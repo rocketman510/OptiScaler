@@ -334,9 +334,16 @@ class ResourceLockDiagnostics
                                                                            std::memory_order_acq_rel))
                     continue;
 
-                // If the read completed while the report was being claimed, discard this candidate.
-                if (pending.state.load(std::memory_order_acquire) != state)
+                // If the read completed or the writer acquired its lock while the report was
+                // being claimed, discard the stale candidate and permit a later ticket to report.
+                if (pending.state.load(std::memory_order_acquire) != state ||
+                    _writerWaiters[slot].load(std::memory_order_acquire) == 0)
+                {
+                    uint64_t claimedTicket = ticket;
+                    pending.reportedTicketPlusOne.compare_exchange_strong(
+                        claimedTicket, 0, std::memory_order_acq_rel);
                     continue;
+                }
 
                 const auto frame = pending.frame.load(std::memory_order_relaxed);
                 const auto resource = pending.resource.load(std::memory_order_relaxed);
