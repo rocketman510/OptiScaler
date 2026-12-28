@@ -464,7 +464,48 @@ class ResourceLockDiagnostics
 };
 
 
- { return _gameCommandQueue; }
+IFGFeature_Dx12::IFGFeature_Dx12()
+{
+    wchar_t value[2] {};
+    const auto length = GetEnvironmentVariableW(L"OPTISCALER_REPROJECTION_LOCK_DIAGNOSTICS", value, 2);
+    if (length == 1 && value[0] == L'1')
+        _resourceLockDiagnostics = std::make_unique<ResourceLockDiagnostics>(_resourceWriterWaiters, this);
+}
+
+IFGFeature_Dx12::~IFGFeature_Dx12() = default;
+
+uint64_t IFGFeature_Dx12::BeginResourceWriterWait(int index, ResourceLockWriterKind writer)
+{
+    const auto waitStartMs = GetTickCount64();
+    const auto writerWaiters =
+        _resourceWriterWaiters[index].fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    if (_resourceLockDiagnostics)
+        _resourceLockDiagnostics->WriterBegin(index, _frameCount, writer, writerWaiters);
+
+    return waitStartMs;
+}
+
+void IFGFeature_Dx12::EndResourceWriterWait(int index, ResourceLockWriterKind writer, uint64_t waitStartMs)
+{
+    const auto waitMs = GetTickCount64() - waitStartMs;
+    if (_resourceLockDiagnostics)
+    {
+        _resourceLockDiagnostics->WriterAcquired(index, _frameCount, writer,
+                                                  _resourceWriterWaiters[index].load(std::memory_order_acquire),
+                                                  waitMs);
+    }
+
+    _resourceWriterWaiters[index].fetch_sub(1, std::memory_order_release);
+}
+
+void IFGFeature_Dx12::RecordReprojectionPresentExit(int index)
+{
+    if (_resourceLockDiagnostics)
+        _resourceLockDiagnostics->PresentExit(index, _frameCount);
+}
+
+ID3D12CommandQueue* IFGFeature_Dx12::GetCommandQueue() { return _gameCommandQueue; }
 
 bool IFGFeature_Dx12::HasResource(FG_ResourceType type, int index)
 {
