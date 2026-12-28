@@ -33,10 +33,7 @@ class PendingWriterGuard
         }
     }
 
-    ~PendingWriterGuard()
-    {
-        acquired();
-    }
+    ~PendingWriterGuard() { acquired(); }
 };
 } // namespace
 
@@ -339,7 +336,8 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
         index = GetIndex();
 
     if (_resourceWriterWaiters[index].load(std::memory_order_acquire) != 0)
-        LOG_WARN("[FGResourceLock] reprojection resource read requested while a writer is waiting thread={} slot={} frame={}",
+        LOG_WARN("[FGResourceLock] reprojection resource read requested while a writer is waiting "
+                 "thread={} slot={} frame={}",
                  GetCurrentThreadId(), index, _frameCount);
 
     const auto waitStart = GetTickCount64();
@@ -421,7 +419,6 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
         // Frame resources can point at the released copies
         if (released)
             _frameResources[i].clear();
-
     }
 
     _mvFlip.reset();
