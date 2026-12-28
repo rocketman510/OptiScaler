@@ -290,25 +290,55 @@ bool Reprojection_Dx12::Present()
     {
         traceStage("resources.begin");
 
-        traceStage("resource.hudless.get.begin");
-        auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
-        traceStage("resource.hudless.get.end");
+        static const bool useSingleResourceLock = []()
+        {
+            wchar_t value[2] {};
+            const auto length = GetEnvironmentVariableW(L"OPTISCALER_REPROJECTION_SINGLE_RESOURCE_LOCK", value, 2);
+            return length == 1 && value[0] == L'1';
+        }();
 
-        traceStage("resource.depth.get.begin");
-        auto depth = GetResource(FG_ResourceType::Depth, fIndex);
-        traceStage("resource.depth.get.end");
+        LockedReprojectionResources lockedResources;
+        LockedDx12Resource hudlessLock;
+        LockedDx12Resource depthLock;
+        LockedDx12Resource velocityLock;
+        Dx12Resource* hudless = nullptr;
+        Dx12Resource* depth = nullptr;
+        Dx12Resource* velocity = nullptr;
 
-        traceStage("resource.velocity.get.begin");
-        auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
-        traceStage("resource.velocity.get.end");
+        if (useSingleResourceLock)
+        {
+            traceStage("resources.single-lock.begin");
+            lockedResources = GetReprojectionResources(fIndex);
+            hudless = lockedResources.hudlessColor;
+            depth = lockedResources.depth;
+            velocity = lockedResources.velocity;
+            traceStage("resources.single-lock.end");
+        }
+        else
+        {
+            traceStage("resource.hudless.get.begin");
+            hudlessLock = GetResource(FG_ResourceType::HudlessColor, fIndex);
+            hudless = hudlessLock.resource;
+            traceStage("resource.hudless.get.end");
+
+            traceStage("resource.depth.get.begin");
+            depthLock = GetResource(FG_ResourceType::Depth, fIndex);
+            depth = depthLock.resource;
+            traceStage("resource.depth.get.end");
+
+            traceStage("resource.velocity.get.begin");
+            velocityLock = GetResource(FG_ResourceType::Velocity, fIndex);
+            velocity = velocityLock.resource;
+            traceStage("resource.velocity.get.end");
+        }
 
         traceStage("resources.end");
-        LOG_TRACE("[Reprojection] frame={} slot={} resources "
+        LOG_TRACE("[Reprojection] frame={} slot={} resourceLockMode={} "
                   "hudless={} hudlessValidity={} depth={} depthValidity={} "
                   "velocity={} velocityValidity={}",
-                  _frameCount, fIndex, static_cast<bool>(hudless), hudless ? (int) hudless->validity : -1,
-                  static_cast<bool>(depth), depth ? (int) depth->validity : -1, static_cast<bool>(velocity),
-                  velocity ? (int) velocity->validity : -1);
+                  _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", hudless != nullptr,
+                  hudless ? (int) hudless->validity : -1, depth != nullptr, depth ? (int) depth->validity : -1,
+                  velocity != nullptr, velocity ? (int) velocity->validity : -1);
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
