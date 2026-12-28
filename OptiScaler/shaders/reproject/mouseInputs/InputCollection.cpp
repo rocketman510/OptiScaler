@@ -21,7 +21,12 @@ void InputCollection::writeLiveSinks()
 void InputCollection::addNewDelta(InputDelta delta)
 {
     {
+        const auto lockStart = Util::GetTimestamp();
+        LOG_TRACE("[ReprojectionInput] addNewDelta lock.begin delta=({}, {})", delta.x, delta.y);
         std::unique_lock<std::shared_mutex> lock(mutex);
+        const auto lockWaitNs = Util::GetTimestamp() - lockStart;
+        if (lockWaitNs > 1000000)
+            LOG_WARN("[ReprojectionInput] addNewDelta lock waited {} ns", lockWaitNs);
 
         for (auto& inputDelta : simToPresentDeltas)
         {
@@ -33,7 +38,12 @@ void InputCollection::addNewDelta(InputDelta delta)
         writeLiveSinks();
     }
 
+    const auto simLockStart = Util::GetTimestamp();
+    LOG_TRACE("[ReprojectionInput] addNewDelta sim-lock.begin");
     std::unique_lock<std::shared_mutex> lock(simDeltasMutex);
+    const auto simLockWaitNs = Util::GetTimestamp() - simLockStart;
+    if (simLockWaitNs > 1000000)
+        LOG_WARN("[ReprojectionInput] addNewDelta sim-lock waited {} ns", simLockWaitNs);
     inProgressSimToSimDelta += delta;
 }
 
@@ -48,7 +58,12 @@ InputDelta InputCollection::readSimsDelta(uint64_t frameId)
 void InputCollection::startCollectingForFrame(uint64_t frameId)
 {
     {
+        const auto lockStart = Util::GetTimestamp();
+        LOG_TRACE("[ReprojectionInput] startCollectingForFrame lock.begin frame={}", frameId);
         std::unique_lock<std::shared_mutex> lock(mutex);
+        const auto lockWaitNs = Util::GetTimestamp() - lockStart;
+        if (lockWaitNs > 1000000)
+            LOG_WARN("[ReprojectionInput] startCollectingForFrame lock waited {} ns", lockWaitNs);
 
         if (frameId == lastSimFrameId)
             return;
@@ -60,7 +75,12 @@ void InputCollection::startCollectingForFrame(uint64_t frameId)
         simStartCumulative[index] = { (int32_t) cumulativeX, (int32_t) cumulativeY };
     }
 
+    const auto simLockStart = Util::GetTimestamp();
+    LOG_TRACE("[ReprojectionInput] startCollectingForFrame sim-lock.begin frame={}", frameId);
     std::unique_lock<std::shared_mutex> lock(simDeltasMutex);
+    const auto simLockWaitNs = Util::GetTimestamp() - simLockStart;
+    if (simLockWaitNs > 1000000)
+        LOG_WARN("[ReprojectionInput] startCollectingForFrame sim-lock waited {} ns", simLockWaitNs);
 
     auto index = frameId % 8;
     simToSimDeltas[index] = inProgressSimToSimDelta;
@@ -69,7 +89,11 @@ void InputCollection::startCollectingForFrame(uint64_t frameId)
 
 InputDelta InputCollection::readDeltaSinceSim(uint64_t frameId)
 {
+    const auto lockStart = Util::GetTimestamp();
+    LOG_TRACE("[ReprojectionInput] readDeltaSinceSim lock.begin frame={}", frameId);
     std::shared_lock<std::shared_mutex> lock(mutex);
+    const auto lockWaitNs = Util::GetTimestamp() - lockStart;
+    LOG_TRACE("[ReprojectionInput] readDeltaSinceSim lock.acquired frame={} waitedNs={}", frameId, lockWaitNs);
 
     auto index = frameId % 8;
     return simToPresentDeltas[index];
