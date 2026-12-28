@@ -8,6 +8,7 @@
 
 #include <magic_enum.hpp>
 #include <array>
+#include <string_view>
 #include <thread>
 
 class ResourceLockDiagnostics
@@ -338,8 +339,8 @@ class ResourceLockDiagnostics
     }
 
   public:
-    explicit ResourceLockDiagnostics(std::atomic<uint32_t>* writerWaiters)
-        : _writerWaiters(writerWaiters), _instance(0)
+    explicit ResourceLockDiagnostics(std::atomic<uint32_t>* writerWaiters, const void* owner)
+        : _writerWaiters(writerWaiters), _instance(reinterpret_cast<uintptr_t>(owner))
     {
         _worker = std::thread(&ResourceLockDiagnostics::Watchdog, this);
         SetThreadPriority(_worker.native_handle(), THREAD_PRIORITY_LOWEST);
@@ -381,8 +382,9 @@ class ResourceLockDiagnostics
         pending.heldReaders.store(heldReaders, std::memory_order_relaxed);
         pending.ticketPlusOne.store(sequence + 1, std::memory_order_release);
 
-        if (writerWaiters > 0)
-            MarkOverlap(slot, sequence + 1, writerWaiters);
+        const auto currentWriterWaiters = _writerWaiters[slot].load(std::memory_order_acquire);
+        if (currentWriterWaiters > 0)
+            MarkOverlap(slot, sequence + 1, currentWriterWaiters);
 
         return sequence;
     }
