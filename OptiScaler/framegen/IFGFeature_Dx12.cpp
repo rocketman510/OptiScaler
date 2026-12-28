@@ -514,6 +514,10 @@ void IFGFeature_Dx12::EndResourceWriterWait(int index, ResourceLockWriterKind wr
     }
 
     _resourceWriterWaiters[index].fetch_sub(1, std::memory_order_release);
+
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] exclusive resource lock waited {} ms thread={} slot={} writer={}", waitMs,
+                 GetCurrentThreadId(), index, static_cast<uint32_t>(writer));
 }
 
 void IFGFeature_Dx12::RecordReprojectionPresentExit(int index)
@@ -795,6 +799,10 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index,
         index = GetIndex();
 
     const auto writerWaitersBefore = _resourceWriterWaiters[index].load(std::memory_order_acquire);
+    if (writerWaitersBefore != 0)
+        LOG_WARN("[FGResourceLock] GetResource requested while a writer is waiting thread={} slot={} type={} frame={}",
+                 GetCurrentThreadId(), index, (int) type, _frameCount);
+
     const auto readSequence =
         (_resourceLockDiagnostics && traceLockOrder)
             ? _resourceLockDiagnostics->BeginReader(index, _frameCount, static_cast<uint32_t>(type),
@@ -804,6 +812,9 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index,
     const auto waitStart = GetTickCount64();
     std::shared_lock lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] GetResource lock waited {} ms thread={} slot={} type={} frame={}", waitMs,
+                 GetCurrentThreadId(), index, (int) type, _frameCount);
 
     if (_resourceLockDiagnostics && traceLockOrder)
     {
@@ -829,6 +840,11 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index,
         index = GetIndex();
 
     const auto writerWaitersBefore = _resourceWriterWaiters[index].load(std::memory_order_acquire);
+    if (writerWaitersBefore != 0)
+        LOG_WARN("[FGResourceLock] reprojection resource read requested while a writer is waiting "
+                 "thread={} slot={} frame={}",
+                 GetCurrentThreadId(), index, _frameCount);
+
     const auto readSequence =
         (_resourceLockDiagnostics && traceLockOrder)
             ? _resourceLockDiagnostics->BeginBatchRead(index, _frameCount, writerWaitersBefore)
@@ -838,6 +854,9 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index,
     LockedReprojectionResources result;
     result.lock = std::shared_lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] reprojection resource read lock waited {} ms thread={} slot={} frame={}", waitMs,
+                 GetCurrentThreadId(), index, _frameCount);
 
     if (_resourceLockDiagnostics && traceLockOrder)
     {
