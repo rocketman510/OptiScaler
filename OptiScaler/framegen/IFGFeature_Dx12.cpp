@@ -14,6 +14,8 @@
 class ResourceLockDiagnostics
 {
     static constexpr uint64_t ReservedSequence = UINT64_MAX;
+    static constexpr uint64_t OverlapFlag = uint64_t { 1 } << 63;
+    static constexpr uint64_t TicketMask = ~OverlapFlag;
     static constexpr size_t EventCapacity = 2048;
     static constexpr uint64_t StallThresholdMs = 500;
 
@@ -78,9 +80,10 @@ class ResourceLockDiagnostics
 
     struct PendingRead
     {
-        std::atomic<uint64_t> ticketPlusOne {};
+        // The high bit marks that this secondary read overlapped a pending writer.
+        // Keeping the ticket and overlap state in one atomic avoids split-state races.
+        std::atomic<uint64_t> state {};
         std::atomic<uint64_t> startedMs {};
-        std::atomic<uint64_t> candidateTicketPlusOne {};
         std::atomic<uint64_t> candidateSinceMs {};
         std::atomic<uint64_t> reportedTicketPlusOne {};
         std::atomic<uint32_t> threadId {};
@@ -104,7 +107,7 @@ class ResourceLockDiagnostics
 
     uint64_t Record(EventKind event, uint32_t frame, uint32_t slot, uint32_t operation, uint32_t resource,
                     uint32_t heldReaders, uint32_t writerWaiters, uint64_t elapsedMs = 0,
-                    uint64_t relatedSequence = UINT64_MAX)
+                    uint64_t relatedSequence = UINT64_MAX, uint32_t threadIdOverride = 0)
     {
         const auto sequence = _nextSequence.fetch_add(1, std::memory_order_relaxed);
         auto& target = _events[sequence % EventCapacity];
@@ -114,7 +117,7 @@ class ResourceLockDiagnostics
         target.elapsedMs.store(elapsedMs, std::memory_order_relaxed);
         target.relatedSequence.store(relatedSequence, std::memory_order_relaxed);
         target.instance.store(_instance, std::memory_order_relaxed);
-        target.threadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        target.threadId.store(threadIdOverride == 0 ? GetCurrentThreadId() : threadIdOverride,\n                              std::memory_order_relaxed);
         target.frame.store(frame, std::memory_order_relaxed);
         target.slot.store(slot, std::memory_order_relaxed);
         target.event.store(static_cast<uint32_t>(event), std::memory_order_relaxed);
@@ -134,16 +137,17 @@ class ResourceLockDiagnostics
     void MarkOverlap(uint32_t slot, uint64_t ticketPlusOne, uint32_t writerCount)
     {
         auto& pending = _pendingReads[slot];
-        if (pending.ticketPlusOne.load(std::memory_order_acquire) != ticketPlusOne)
-            return;
-
-        uint64_t expected = 0;
-        if (!pending.candidateTicketPlusOne.compare_exchange_strong(expected, ticketPlusOne,
-                                                                    std::memory_order_acq_rel))
+        if (pending.state.load(std::memory_order_acquire) != ticketPlusOne)
             return;
 
         const auto now = GetTickCount64();
-        pending.candidateSinceMs.store(now, std::memory_order_release);
+        pending.candidateSinceMs.store(now, std::memory_order_relaxed);
+
+        uint64_t expected = ticketPlusOne;
+        if (!pending.state.compare_exchange_strong(expected, ticketPlusOne | OverlapFlag,
+                                                   std::memory_order_acq_rel))
+            return;
+
         const auto frame = pending.frame.load(std::memory_order_relaxed);
         const auto resource = pending.resource.load(std::memory_order_relaxed);
         const auto held = pending.heldReaders.load(std::memory_order_relaxed);
@@ -291,18 +295,17 @@ class ResourceLockDiagnostics
             for (uint32_t slot = 0; slot < BUFFER_COUNT; ++slot)
             {
                 auto& pending = _pendingReads[slot];
-                const auto ticket = pending.ticketPlusOne.load(std::memory_order_acquire);
-                if (ticket == 0 || ticket == ReservedSequence)
+                const auto state = pending.state.load(std::memory_order_acquire);
+                if (state == 0 || state == ReservedSequence || (state & OverlapFlag) == 0)
                     continue;
 
-                if (pending.candidateTicketPlusOne.load(std::memory_order_acquire) != ticket)
-                    continue;
-
+                const auto ticket = state & TicketMask;
                 const auto candidateSince = pending.candidateSinceMs.load(std::memory_order_acquire);
                 if (candidateSince == 0 || now < candidateSince || now - candidateSince < StallThresholdMs)
                     continue;
 
-                if (_writerWaiters[slot].load(std::memory_order_acquire) == 0)
+                const auto writers = _writerWaiters[slot].load(std::memory_order_acquire);
+                if (writers == 0)
                     continue;
 
                 uint64_t expected = 0;
@@ -310,15 +313,18 @@ class ResourceLockDiagnostics
                                                                            std::memory_order_acq_rel))
                     continue;
 
+                // If the read completed while the report was being claimed, discard this candidate.
+                if (pending.state.load(std::memory_order_acquire) != state)
+                    continue;
+
                 const auto frame = pending.frame.load(std::memory_order_relaxed);
                 const auto resource = pending.resource.load(std::memory_order_relaxed);
                 const auto held = pending.heldReaders.load(std::memory_order_relaxed);
                 const auto threadId = pending.threadId.load(std::memory_order_relaxed);
-                const auto writers = _writerWaiters[slot].load(std::memory_order_acquire);
                 const auto elapsed = now - candidateSince;
 
                 Record(EventKind::CycleSuspected, frame, slot, static_cast<uint32_t>(Operation::GetResource),
-                       resource, held, writers, elapsed, ticket - 1);
+                       resource, held, writers, elapsed, ticket - 1, threadId);
                 _stalledCount.fetch_add(1, std::memory_order_relaxed);
                 _dumpMask.fetch_or(1u << slot, std::memory_order_release);
             }
@@ -360,7 +366,7 @@ class ResourceLockDiagnostics
 
         auto& pending = _pendingReads[slot];
         uint64_t expected = 0;
-        if (!pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence, std::memory_order_acq_rel))
+        if (!pending.state.compare_exchange_strong(expected, ReservedSequence, std::memory_order_acq_rel))
         {
             Record(EventKind::PendingReadCollision, frame, slot, static_cast<uint32_t>(Operation::GetResource),
                    resource, heldReaders, writerWaiters, 0, sequence);
@@ -370,13 +376,12 @@ class ResourceLockDiagnostics
         const auto now = GetTickCount64();
         pending.startedMs.store(now, std::memory_order_relaxed);
         pending.candidateSinceMs.store(0, std::memory_order_relaxed);
-        pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
         pending.reportedTicketPlusOne.store(0, std::memory_order_relaxed);
         pending.threadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
         pending.frame.store(frame, std::memory_order_relaxed);
         pending.resource.store(resource, std::memory_order_relaxed);
         pending.heldReaders.store(heldReaders, std::memory_order_relaxed);
-        pending.ticketPlusOne.store(sequence + 1, std::memory_order_release);
+        pending.state.store(sequence + 1, std::memory_order_release);
 
         const auto currentWriterWaiters = _writerWaiters[slot].load(std::memory_order_acquire);
         if (currentWriterWaiters > 0)
@@ -396,20 +401,25 @@ class ResourceLockDiagnostics
         {
             auto& pending = _pendingReads[slot];
             const auto ticket = sequence + 1;
-            if (pending.ticketPlusOne.load(std::memory_order_acquire) == ticket)
-            {
-                if (writerWaiters > 0)
-                    MarkOverlap(slot, ticket, writerWaiters);
+            auto state = pending.state.load(std::memory_order_acquire);
 
-                uint64_t expected = ticket;
-                if (pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence,
-                                                                   std::memory_order_acq_rel))
+            if (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
+            {
+                if ((state & OverlapFlag) == 0 && writerWaiters > 0)
                 {
-                    tracked = true;
-                    overlapped = pending.candidateTicketPlusOne.load(std::memory_order_acquire) == ticket;
-                    candidateSince = pending.candidateSinceMs.load(std::memory_order_relaxed);
-                    pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
-                    pending.ticketPlusOne.store(0, std::memory_order_release);
+                    MarkOverlap(slot, ticket, writerWaiters);
+                    state = pending.state.load(std::memory_order_acquire);
+                }
+
+                while (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
+                {
+                    if (pending.state.compare_exchange_weak(state, 0, std::memory_order_acq_rel))
+                    {
+                        tracked = true;
+                        overlapped = (state & OverlapFlag) != 0;
+                        candidateSince = pending.candidateSinceMs.load(std::memory_order_relaxed);
+                        break;
+                    }
                 }
             }
         }
@@ -445,9 +455,9 @@ class ResourceLockDiagnostics
         const auto operation = WriterOperation(writer);
         Record(EventKind::WriterBegin, frame, slot, operation, UINT32_MAX, 0, writerWaiters);
 
-        const auto ticket = _pendingReads[slot].ticketPlusOne.load(std::memory_order_acquire);
-        if (ticket != 0 && ticket != ReservedSequence)
-            MarkOverlap(slot, ticket, writerWaiters);
+        const auto state = _pendingReads[slot].state.load(std::memory_order_acquire);
+        if (state != 0 && state != ReservedSequence && (state & OverlapFlag) == 0)
+            MarkOverlap(slot, state, writerWaiters);
     }
 
     void WriterAcquired(uint32_t slot, uint32_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters,
