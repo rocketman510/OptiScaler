@@ -11,6 +11,14 @@
 #include <misc/DeferredRelease.h>
 #include <magic_enum.hpp>
 
+namespace
+{
+int GetReprojectionResourceState(const Dx12Resource* resource)
+{
+    return resource ? static_cast<int>(resource->validity) + 1 : 0;
+}
+} // namespace
+
 void Reprojection_Dx12::ReleaseObjects()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
@@ -344,11 +352,9 @@ bool Reprojection_Dx12::Present()
         }
 
         traceStage("resources.end");
-        const auto resourceState = [](const Dx12Resource* resource) {
-            return resource ? static_cast<int>(resource->validity) + 1 : 0;
-        };
-        const int resourceStateCode =
-            resourceState(hudless) | (resourceState(depth) << 3) | (resourceState(velocity) << 6);
+        const int resourceStateCode = GetReprojectionResourceState(hudless) |
+                                      (GetReprojectionResourceState(depth) << 3) |
+                                      (GetReprojectionResourceState(velocity) << 6);
         static std::atomic<int> previousResourceState { -1 };
         const int oldResourceState = previousResourceState.exchange(resourceStateCode, std::memory_order_relaxed);
         if (resourceStateCode != oldResourceState)
