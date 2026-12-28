@@ -295,8 +295,9 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
         index = GetIndex();
 
     const auto waitStart = GetTickCount64();
-    LOG_TRACE("[FGResourceLock] GetResource lock.begin thread={} slot={} type={} frame={}", GetCurrentThreadId(),
-              index, (int) type, _frameCount);
+    LOG_TRACE("[FGResourceLock] GetResource lock.begin thread={} slot={} "
+              "type={} frame={}",
+              GetCurrentThreadId(), index, (int) type, _frameCount);
     std::shared_lock lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
     LOG_TRACE("[FGResourceLock] GetResource lock.acquired thread={} slot={} type={} frame={} waitMs={}",
@@ -306,7 +307,8 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
 
     auto it = resources.find(type);
     const bool found = it != resources.end();
-    LOG_TRACE("[FGResourceLock] GetResource lookup.complete thread={} slot={} type={} frame={} found={} entries={} lock-retained=true",
+    LOG_TRACE("[FGResourceLock] GetResource lookup.complete thread={} slot={} "
+              "type={} frame={} found={} entries={} lock-retained=true",
               GetCurrentThreadId(), index, (int) type, _frameCount, found, resources.size());
 
     if (found)
@@ -338,7 +340,8 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
     result.hudlessColor = findResource(FG_ResourceType::HudlessColor);
     result.depth = findResource(FG_ResourceType::Depth);
     result.velocity = findResource(FG_ResourceType::Velocity);
-    LOG_TRACE("[FGResourceLock] GetReprojectionResources lookup.complete thread={} slot={} frame={} hudless={} depth={} velocity={} entries={} lock-retained=true",
+    LOG_TRACE("[FGResourceLock] GetReprojectionResources lookup.complete "
+              "thread={} slot={} frame={} hudless={} depth={} velocity={} entries={} lock-retained=true",
               GetCurrentThreadId(), index, _frameCount, result.hudlessColor != nullptr, result.depth != nullptr,
               result.velocity != nullptr, resources.size());
 
