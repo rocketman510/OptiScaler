@@ -45,12 +45,11 @@ bool IFGFeature_Dx12::WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64
     const auto waitResult = WaitForSingleObject(event, 5000);
     const auto elapsedMs = GetTickCount64() - waitStarted;
     const auto completedAfterWait = fence->GetCompletedValue();
-    LOG_TRACE("[D3D12Fence] wait.end fence={:X} target={} completed={} result={:X} elapsedMs={}",
-              (size_t) fence, value, completedAfterWait, waitResult, elapsedMs);
+    LOG_TRACE("[D3D12Fence] wait.end fence={:X} target={} completed={} result={:X} elapsedMs={}", (size_t) fence, value,
+              completedAfterWait, waitResult, elapsedMs);
     if (waitResult != WAIT_OBJECT_0)
     {
-        LOG_ERROR("Fence wait failed. fence {}, completed {}, waitResult {:X}", value, completedAfterWait,
-                  waitResult);
+        LOG_ERROR("Fence wait failed. fence {}, completed {}, waitResult {:X}", value, completedAfterWait, waitResult);
         return false;
     }
 
@@ -261,11 +260,10 @@ ID3D12GraphicsCommandList* IFGFeature_Dx12::GetSCCommandList(int index)
     if (!_scCommandListResetted[index])
     {
         // Keeps the old behavior when the wait fails, callers can't handle a null list
-        LOG_TRACE("[D3D12Fence] SC allocator reuse.begin slot={} fenceValue={}", index,
-                  _scAllocatorFenceValues[index]);
+        LOG_TRACE("[D3D12Fence] SC allocator reuse.begin slot={} fenceValue={}", index, _scAllocatorFenceValues[index]);
         const auto waitSucceeded = WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
-        LOG_TRACE("[D3D12Fence] SC allocator reuse.wait-returned slot={} success={} completed={}", index,
-                  waitSucceeded, _scFence ? _scFence->GetCompletedValue() : 0);
+        LOG_TRACE("[D3D12Fence] SC allocator reuse.wait-returned slot={} success={} completed={}", index, waitSucceeded,
+                  _scFence ? _scFence->GetCompletedValue() : 0);
 
         LOG_TRACE("[D3D12Fence] SC allocator reset.begin slot={}", index);
         auto result = _scCommandAllocator[index]->Reset();

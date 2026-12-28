@@ -621,12 +621,10 @@ bool Reproject_Dx12::WarpReal(ID3D12GraphicsCommandList* cmdList, const Reprojec
 
 bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionParams& params, const PassDesc& pass)
 {
-    const auto traceStage = [&](const char* stage)
-    {
-        LOG_TRACE("[Reproject] buffer={} stage={}", _counter, stage);
-    };
+    const auto traceStage = [&](const char* stage) { LOG_TRACE("[Reproject] buffer={} stage={}", _counter, stage); };
     traceStage("record.enter");
-    LOG_TRACE("[Reproject] buffer={} prepare={} latch={} warp={} syncLatched={} depthWarp={} depth={}x{} cacheEnabled={} cacheSize={}",
+    LOG_TRACE("[Reproject] buffer={} prepare={} latch={} warp={} syncLatched={} depthWarp={} depth={}x{} "
+              "cacheEnabled={} cacheSize={}",
               _counter, pass.prepare, pass.latch, pass.warp, pass.syncLatched, params.DepthWarp, params.DepthWidth,
               params.DepthHeight, params.CacheEnabled, params.CacheSize);
 

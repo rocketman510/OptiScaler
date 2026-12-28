@@ -240,9 +240,7 @@ bool Reprojection_Dx12::Present()
 {
     auto fIndex = GetIndex();
     const auto traceStage = [&](const char* stage)
-    {
-        LOG_TRACE("[Reprojection] frame={} slot={} stage={}", _frameCount, fIndex, stage);
-    };
+    { LOG_TRACE("[Reprojection] frame={} slot={} stage={}", _frameCount, fIndex, stage); };
 
     traceStage("present.enter");
 
@@ -371,10 +369,9 @@ bool Reprojection_Dx12::Present()
                 traceStage("camera-scan.end");
 
                 traceStage("reproject.dispatch.begin");
-                const bool dispatchSucceeded =
-                    _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(),
-                                         hudless->state, depth->GetResource(), depth->state, velocityResource,
-                                         velocityState);
+                const bool dispatchSucceeded = _reproject->Dispatch(
+                    (IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(), hudless->state,
+                    depth->GetResource(), depth->state, velocityResource, velocityState);
                 LOG_TRACE("[Reprojection] frame={} slot={} dispatchSucceeded={} bypassed={}", _frameCount, fIndex,
                           dispatchSucceeded, _reproject->IsBypassed());
                 traceStage("reproject.dispatch.end");
