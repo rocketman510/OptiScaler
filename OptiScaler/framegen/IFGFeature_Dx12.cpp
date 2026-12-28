@@ -275,14 +275,25 @@ class ResourceLockDiagnostics
             LOG_WARN("[ReprojectionLockDiag] history truncated slot={} omittedSequenceCount={}", slot, dropped);
         }
 
-        for (auto sequence = begin; sequence < end; ++sequence)
+        auto nextSequence = begin;
+        for (; nextSequence < end; ++nextSequence)
         {
+            const auto& entry = _events[nextSequence % EventCapacity];
+            const auto published = entry.published.load(std::memory_order_acquire);
+            if (published == ReservedSequence)
+            {
+                // A producer has reserved this sequence but has not published its payload yet.
+                // Retry from here on the next watchdog tick rather than skipping it.
+                _dumpMask.fetch_or(1u << slot, std::memory_order_release);
+                break;
+            }
+
             EventSnapshot event {};
-            if (ReadEvent(sequence, event) && event.slot == slot)
+            if (ReadEvent(nextSequence, event) && event.slot == slot)
                 EmitEvent(event);
         }
 
-        _dumpCursors[slot] = end;
+        _dumpCursors[slot] = nextSequence;
     }
 
     void Watchdog()
@@ -406,12 +417,6 @@ class ResourceLockDiagnostics
 
             if (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
             {
-                if ((state & OverlapFlag) == 0 && writerWaiters > 0)
-                {
-                    MarkOverlap(slot, ticket, writerWaiters);
-                    state = pending.state.load(std::memory_order_acquire);
-                }
-
                 while (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
                 {
                     if (pending.state.compare_exchange_weak(state, 0, std::memory_order_acq_rel))
