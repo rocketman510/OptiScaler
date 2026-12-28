@@ -244,12 +244,18 @@ bool Reprojection_Dx12::Present()
 
     traceStage("present.enter");
 
+    traceStage("mouse-delta.read.begin");
     auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
+    traceStage("mouse-delta.read.end");
     LOG_TRACE("mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
 
+    traceStage("sim-timestamp.begin");
     _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
+    traceStage("sim-timestamp.end");
 
+    traceStage("active-state.begin");
     _reprojectionActive = IsActive();
+    traceStage("active-state.end");
     traceStage("present.state-read");
 
     // 1. Dispatch custom UI and Hudless shaders
@@ -287,6 +293,10 @@ bool Reprojection_Dx12::Present()
         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
         auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
         traceStage("resources.end");
+        LOG_TRACE("[Reprojection] frame={} slot={} resources hudlessPresent={} hudlessValidity={} depthPresent={} depthValidity={} velocityPresent={} velocityValidity={}",
+                  _frameCount, fIndex, hudless != nullptr, hudless ? (int) hudless->validity : -1, depth != nullptr,
+                  depth ? (int) depth->validity : -1, velocity != nullptr,
+                  velocity ? (int) velocity->validity : -1);
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
