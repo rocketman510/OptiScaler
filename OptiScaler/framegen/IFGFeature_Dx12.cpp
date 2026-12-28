@@ -32,6 +32,7 @@ bool IFGFeature_Dx12::WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64
     if (completedValue >= value)
         return true;
 
+    LOG_TRACE("[D3D12Fence] wait.begin fence={:X} target={} completed={}", (size_t) fence, value, completedValue);
     auto result = fence->SetEventOnCompletion(value, event);
     if (FAILED(result))
     {
@@ -40,10 +41,15 @@ bool IFGFeature_Dx12::WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64
         return false;
     }
 
+    const auto waitStarted = GetTickCount64();
     const auto waitResult = WaitForSingleObject(event, 5000);
+    const auto elapsedMs = GetTickCount64() - waitStarted;
+    const auto completedAfterWait = fence->GetCompletedValue();
+    LOG_TRACE("[D3D12Fence] wait.end fence={:X} target={} completed={} result={:X} elapsedMs={}",
+              (size_t) fence, value, completedAfterWait, waitResult, elapsedMs);
     if (waitResult != WAIT_OBJECT_0)
     {
-        LOG_ERROR("Fence wait failed. fence {}, completed {}, waitResult {:X}", value, fence->GetCompletedValue(),
+        LOG_ERROR("Fence wait failed. fence {}, completed {}, waitResult {:X}", value, completedAfterWait,
                   waitResult);
         return false;
     }
@@ -60,7 +66,10 @@ UINT64 IFGFeature_Dx12::SignalSCFence()
 
     // Values must reach the queue in order
     const auto value = ++_scFenceValue;
+    LOG_TRACE("[D3D12Fence] SC signal.begin queue={:X} fence={:X} value={}", (size_t) _gameCommandQueue,
+              (size_t) _scFence, value);
     auto result = _gameCommandQueue->Signal(_scFence, value);
+    LOG_TRACE("[D3D12Fence] SC signal.end value={} result={:X}", value, (UINT) result);
 
     if (FAILED(result))
     {
@@ -77,12 +86,17 @@ void IFGFeature_Dx12::SubmitSCCommandList(UINT index)
         return;
 
     LOG_DEBUG("Executing _scCommandList[{}]: {:X}", index, (size_t) _scCommandList[index]);
-    auto closeResult = _scCommandList[index]->Close();
+    LOG_TRACE("[D3D12Fence] SC submit.begin slot={} list={:X}", index, (size_t) _scCommandList[index]);
+    const auto closeResult = _scCommandList[index]->Close();
+    LOG_TRACE("[D3D12Fence] SC close.end slot={} result={:X}", index, (UINT) closeResult);
 
     if (closeResult == S_OK)
     {
+        LOG_TRACE("[D3D12Fence] SC execute.begin slot={} queue={:X}", index, (size_t) _gameCommandQueue);
         _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[index]);
+        LOG_TRACE("[D3D12Fence] SC execute.end slot={}", index);
         _scAllocatorFenceValues[index] = SignalSCFence();
+        LOG_TRACE("[D3D12Fence] SC submit.end slot={} fenceValue={}", index, _scAllocatorFenceValues[index]);
     }
     else
     {
@@ -247,13 +261,21 @@ ID3D12GraphicsCommandList* IFGFeature_Dx12::GetSCCommandList(int index)
     if (!_scCommandListResetted[index])
     {
         // Keeps the old behavior when the wait fails, callers can't handle a null list
-        WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
+        LOG_TRACE("[D3D12Fence] SC allocator reuse.begin slot={} fenceValue={}", index,
+                  _scAllocatorFenceValues[index]);
+        const auto waitSucceeded = WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
+        LOG_TRACE("[D3D12Fence] SC allocator reuse.wait-returned slot={} success={} completed={}", index,
+                  waitSucceeded, _scFence ? _scFence->GetCompletedValue() : 0);
 
+        LOG_TRACE("[D3D12Fence] SC allocator reset.begin slot={}", index);
         auto result = _scCommandAllocator[index]->Reset();
+        LOG_TRACE("[D3D12Fence] SC allocator reset.end slot={} result={:X}", index, (UINT) result);
 
         if (result == S_OK)
         {
+            LOG_TRACE("[D3D12Fence] SC command-list reset.begin slot={}", index);
             result = _scCommandList[index]->Reset(_scCommandAllocator[index], nullptr);
+            LOG_TRACE("[D3D12Fence] SC command-list reset.end slot={} result={:X}", index, (UINT) result);
 
             if (result == S_OK)
                 _scCommandListResetted[index] = true;
