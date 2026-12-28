@@ -417,6 +417,14 @@ class ResourceLockDiagnostics
 
             if (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
             {
+                // Catch the brief race where a reader acquires before the writer thread
+                // publishes its WriterBegin event. This is a resolved overlap, not a stall.
+                if ((state & OverlapFlag) == 0 && writerWaiters > 0)
+                {
+                    MarkOverlap(slot, ticket, writerWaiters);
+                    state = pending.state.load(std::memory_order_acquire);
+                }
+
                 while (state != 0 && state != ReservedSequence && (state & TicketMask) == ticket)
                 {
                     if (pending.state.compare_exchange_weak(state, 0, std::memory_order_acq_rel))
