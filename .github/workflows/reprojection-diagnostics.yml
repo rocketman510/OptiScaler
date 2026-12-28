@@ -1,9 +1,6 @@
 name: Reprojection diagnostics build
 
 on:
-  push:
-    branches:
-      - debug/reprojection-instrumentation
   workflow_dispatch:
 
 permissions:
