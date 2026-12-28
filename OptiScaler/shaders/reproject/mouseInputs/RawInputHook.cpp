@@ -40,33 +40,42 @@ HWND RawInputHook::FindGameWindow()
 
 void RawInputHook::PollingThreadLoop()
 {
+    LOG_TRACE("[ReprojectionInput] polling thread begin tid={}", GetCurrentThreadId());
     WNDCLASSEX wc = { 0 };
     wc.cbSize = sizeof(WNDCLASSEX);
     wc.lpfnWndProc = HiddenWndProc;
     wc.hInstance = GetModuleHandle(NULL);
     wc.lpszClassName = L"HiddenRawInputWnd";
 
-    RegisterClassEx(&wc);
+    const auto classAtom = RegisterClassEx(&wc);
+    LOG_TRACE("[ReprojectionInput] RegisterClassEx atom={} error={}", classAtom, GetLastError());
 
     hiddenWindow =
         CreateWindowEx(0, wc.lpszClassName, L"RawInputPoller", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    LOG_TRACE("[ReprojectionInput] hidden window created hwnd={:X} error={}", (size_t) hiddenWindow, GetLastError());
 
     RegisterHiddenWindow();
+    LOG_TRACE("[ReprojectionInput] hidden window registration complete");
 
     MSG msg;
 
+    LOG_TRACE("[ReprojectionInput] message loop begin");
     while (isRunning && GetMessage(&msg, NULL, 0, 0) > 0)
     {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
 
+    LOG_TRACE("[ReprojectionInput] message loop exit running={} message={} error={}", isRunning.load(), msg.message,
+              GetLastError());
     DestroyWindow(hiddenWindow);
     UnregisterClass(wc.lpszClassName, wc.hInstance);
+    LOG_TRACE("[ReprojectionInput] polling thread end");
 }
 
 void RawInputHook::ReadGameRegistration()
 {
+    LOG_TRACE("[ReprojectionInput] reading game's raw-input registration");
     UINT count = 0;
     GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
 
@@ -85,11 +94,14 @@ void RawInputHook::ReadGameRegistration()
                 gameWindow = device.hwndTarget;
         }
     }
+    LOG_TRACE("[ReprojectionInput] game raw-input registration: registered={} flags={:#x} hwnd={:X}",
+              gameMouseRegistered.load(), gameMouseFlags.load(), (size_t) gameWindow);
 }
 
 // Must run on the hidden window's thread
 void RawInputHook::RegisterHiddenWindow()
 {
+    LOG_TRACE("[ReprojectionInput] RegisterHiddenWindow begin hwnd={:X}", (size_t) hiddenWindow);
     DWORD flags = RIDEV_INPUTSINK;
     if (gameMouseRegistered)
         flags |= gameMouseFlags & (RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE);
@@ -100,8 +112,10 @@ void RawInputHook::RegisterHiddenWindow()
     rid[0].dwFlags = flags;
     rid[0].hwndTarget = hiddenWindow;
 
-    if (!o_RegisterRawInputDevices(rid, 1, sizeof(rid[0])))
+    const auto registered = o_RegisterRawInputDevices(rid, 1, sizeof(rid[0]));
+    if (!registered)
         LOG_WARN("RegisterRawInputDevices failed flags: {:#x} error: {}", flags, GetLastError());
+    LOG_TRACE("[ReprojectionInput] RegisterHiddenWindow end registered={} flags={:#x}", registered, flags);
 }
 
 void RawInputHook::RestoreGameRegistration()
