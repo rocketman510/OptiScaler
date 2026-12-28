@@ -52,7 +52,7 @@ class ResourceLockDiagnostics
         std::atomic<uint64_t> relatedSequence {};
         std::atomic<uintptr_t> instance {};
         std::atomic<uint32_t> threadId {};
-        std::atomic<uint32_t> frame {};
+        std::atomic<uint64_t> frame {};
         std::atomic<uint32_t> slot {};
         std::atomic<uint32_t> event {};
         std::atomic<uint32_t> operation {};
@@ -69,7 +69,7 @@ class ResourceLockDiagnostics
         uint64_t relatedSequence {};
         uintptr_t instance {};
         uint32_t threadId {};
-        uint32_t frame {};
+        uint64_t frame {};
         uint32_t slot {};
         EventKind event {};
         uint32_t operation {};
@@ -87,7 +87,7 @@ class ResourceLockDiagnostics
         std::atomic<uint64_t> candidateSinceMs {};
         std::atomic<uint64_t> reportedTicketPlusOne {};
         std::atomic<uint32_t> threadId {};
-        std::atomic<uint32_t> frame {};
+        std::atomic<uint64_t> frame {};
         std::atomic<uint32_t> resource { UINT32_MAX };
         std::atomic<uint32_t> heldReaders {};
     };
@@ -105,7 +105,7 @@ class ResourceLockDiagnostics
     std::atomic<bool> _stop {};
     std::thread _worker;
 
-    uint64_t Record(EventKind event, uint32_t frame, uint32_t slot, uint32_t operation, uint32_t resource,
+    uint64_t Record(EventKind event, uint64_t frame, uint32_t slot, uint32_t operation, uint32_t resource,
                     uint32_t heldReaders, uint32_t writerWaiters, uint64_t elapsedMs = 0,
                     uint64_t relatedSequence = UINT64_MAX, uint32_t threadIdOverride = 0)
     {
@@ -379,7 +379,7 @@ class ResourceLockDiagnostics
             _worker.join();
     }
 
-    uint64_t BeginReader(uint32_t slot, uint32_t frame, uint32_t resource, uint32_t heldReaders,
+    uint64_t BeginReader(uint32_t slot, uint64_t frame, uint32_t resource, uint32_t heldReaders,
                          uint32_t writerWaiters)
     {
         const auto sequence = Record(EventKind::ReadBegin, frame, slot, static_cast<uint32_t>(Operation::GetResource),
@@ -415,7 +415,7 @@ class ResourceLockDiagnostics
         return sequence;
     }
 
-    void CompleteReader(uint32_t slot, uint32_t frame, uint32_t resource, uint32_t heldReaders,
+    void CompleteReader(uint32_t slot, uint64_t frame, uint32_t resource, uint32_t heldReaders,
                         uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
     {
         bool tracked = false;
@@ -464,20 +464,20 @@ class ResourceLockDiagnostics
         }
     }
 
-    uint64_t BeginBatchRead(uint32_t slot, uint32_t frame, uint32_t writerWaiters)
+    uint64_t BeginBatchRead(uint32_t slot, uint64_t frame, uint32_t writerWaiters)
     {
         return Record(EventKind::BatchReadBegin, frame, slot,
                       static_cast<uint32_t>(Operation::GetReprojectionResources), UINT32_MAX, 0, writerWaiters);
     }
 
-    void CompleteBatchRead(uint32_t slot, uint32_t frame, uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
+    void CompleteBatchRead(uint32_t slot, uint64_t frame, uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
     {
         Record(EventKind::BatchReadAcquired, frame, slot,
                static_cast<uint32_t>(Operation::GetReprojectionResources), UINT32_MAX, 0, writerWaiters, waitMs,
                sequence);
     }
 
-    void WriterBegin(uint32_t slot, uint32_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters)
+    void WriterBegin(uint32_t slot, uint64_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters)
     {
         const auto operation = WriterOperation(writer);
         Record(EventKind::WriterBegin, frame, slot, operation, UINT32_MAX, 0, writerWaiters);
@@ -487,14 +487,14 @@ class ResourceLockDiagnostics
             MarkOverlap(slot, state, writerWaiters);
     }
 
-    void WriterAcquired(uint32_t slot, uint32_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters,
+    void WriterAcquired(uint32_t slot, uint64_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters,
                         uint64_t waitMs)
     {
         Record(EventKind::WriterAcquired, frame, slot, WriterOperation(writer), UINT32_MAX, 0, writerWaiters,
                waitMs);
     }
 
-    void PresentExit(uint32_t slot, uint32_t frame)
+    void PresentExit(uint32_t slot, uint64_t frame)
     {
         Record(EventKind::PresentExit, frame, slot, static_cast<uint32_t>(Operation::GetResource), UINT32_MAX, 0,
                _writerWaiters[slot].load(std::memory_order_acquire));
