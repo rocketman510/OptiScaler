@@ -418,7 +418,19 @@ Reproject_Dx12::Reproject_Dx12(std::string InName, ID3D12Device* InDevice) : Sha
         _depthWarpSupported = true;
     }
 
-    RawInputHook::getInstance().start();
+    wchar_t disableRawInputHook[2] {};
+    const auto disableRawInputHookLength =
+        GetEnvironmentVariableW(L"OPTISCALER_DISABLE_REPROJECTION_RAW_INPUT_HOOK", disableRawInputHook, 2);
+    if (disableRawInputHookLength == 1 && disableRawInputHook[0] == L'1')
+    {
+        LOG_WARN("Reprojection raw-input hook disabled by OPTISCALER_DISABLE_REPROJECTION_RAW_INPUT_HOOK=1");
+    }
+    else
+    {
+        LOG_TRACE("[ReprojectionInput] RawInputHook::start begin");
+        RawInputHook::getInstance().start();
+        LOG_TRACE("[ReprojectionInput] RawInputHook::start end");
+    }
 }
 
 bool Reproject_Dx12::CopyCompatible(DXGI_FORMAT a, DXGI_FORMAT b)
@@ -609,6 +621,15 @@ bool Reproject_Dx12::WarpReal(ID3D12GraphicsCommandList* cmdList, const Reprojec
 
 bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionParams& params, const PassDesc& pass)
 {
+    const auto traceStage = [&](const char* stage)
+    {
+        LOG_TRACE("[Reproject] buffer={} stage={}", _counter, stage);
+    };
+    traceStage("record.enter");
+    LOG_TRACE("[Reproject] buffer={} prepare={} latch={} warp={} syncLatched={} depthWarp={} depth={}x{} cacheEnabled={} cacheSize={}",
+              _counter, pass.prepare, pass.latch, pass.warp, pass.syncLatched, params.DepthWarp, params.DepthWidth,
+              params.DepthHeight, params.CacheEnabled, params.CacheSize);
+
     auto realPresent = pass.present;
     auto realPresentState = pass.presentState;
     auto fakePresent = pass.fake;
@@ -628,6 +649,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
 
     if (pass.warp)
     {
+        traceStage("output-buffer.create.begin");
         // Recreated when the present size or format changes, kept in COPY_SOURCE between dispatches
         auto previousBuffer = currentBuffer;
         auto resourceFlags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -641,6 +663,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
         if (currentBuffer != previousBuffer)
             currentBuffer->SetName(L"Reproject_Buffer");
     }
+    traceStage("output-buffer.create.end");
 
     // Not every caller provides depth size
     if (params.DepthWidth == 0 || params.DepthHeight == 0)
@@ -651,12 +674,14 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     }
 
     // A pass without the prepare uses the mask of the last one
+    traceStage("depth-mask.resources.begin");
     if (pass.prepare &&
         (!CreateMaskResource(&_depthMaskTemp, params.DepthWidth, params.DepthHeight, L"Reproject_DepthMaskTemp") ||
          !CreateMaskResource(&_depthMask, params.DepthWidth, params.DepthHeight, L"Reproject_DepthMask")))
     {
         return false;
     }
+    traceStage("depth-mask.resources.end");
 
     auto presentFormat = realPresent->GetDesc().Format;
     auto hudlessFormat = hudless->GetDesc().Format;
@@ -675,20 +700,25 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     // as they get premultiplied by a decaying confidence
     constexpr auto cacheColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
+    traceStage("cache.resources.begin");
     bool cacheReady = params.CacheEnabled && CreateCacheResources(params.CacheSize, cacheColorFormat);
+    traceStage("cache.resources.end");
 
     // Keyed on the option, the third person bypass toggles too often to free on it
     if (!Config::Instance()->ReprojectionDirectionCache.value_or_default() && _cacheColor[0] != nullptr)
         ReleaseCacheResources();
     auto plan = PlanDispatch(params, cacheReady, velocity != nullptr);
+    traceStage("dispatch.plan.ready");
 
     // Without it the newer camera is still followed, by rotation only
+    traceStage("warp-depth.resources.begin");
     if (params.DepthWarp != 0 && !CreateMaskResource(&_warpDepth, params.DepthWidth, params.DepthHeight,
                                                      L"Reproject_WarpDepth", DXGI_FORMAT_R32_UINT))
     {
         params.DepthWarp = 0;
         params.CameraTranslation = TranslationNone;
     }
+    traceStage("warp-depth.resources.end");
 
     if (pass.warp && pass.copyPresent)
     {
@@ -714,6 +744,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
                         pass.copyPresent ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
+    traceStage("input-resource-barriers.end");
 
     // Create views
     auto presentDesc = realPresent->GetDesc();
@@ -820,12 +851,15 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     latchedUavDesc.Buffer.NumElements = pass.latchedCount;
     latchedUavDesc.Buffer.StructureByteStride = sizeof(XMFLOAT4);
     _device->CreateUnorderedAccessView(pass.latched, nullptr, &latchedUavDesc, currentHeap.GetUavCPU(3));
+    traceStage("descriptor-creation.end");
 
+    traceStage("constants-buffer.create.begin");
     if (!CreateConstantsBuffer(_device, _constantBuffers[_heapIndex], params, currentHeap.GetCbvCPU(0)))
     {
         LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
         return false;
     }
+    traceStage("constants-buffer.create.end");
 
     D3D12_CONSTANT_BUFFER_VIEW_DESC liveCbvDesc {};
     liveCbvDesc.BufferLocation = _liveInput->GetGPUVirtualAddress();
@@ -844,6 +878,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
 
     if (pass.prepare)
     {
+        traceStage("depth-mask.prepass.begin");
         // Writes straight to _depthMask when CutoffExpandPx == 0
         cmdList->SetPipelineState(_maskPipelineH);
         cmdList->Dispatch(maskDispatchWidth, maskDispatchHeight, 1);
@@ -860,6 +895,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
     }
+    traceStage("depth-mask.prepass.end");
 
     ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -867,17 +903,20 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     // Motion vector statistics, a single group
     if (plan.statsUpdate)
     {
+        traceStage("stats.dispatch.begin");
         cmdList->SetPipelineState(_statsPipeline);
         cmdList->Dispatch(1, 1, 1);
 
         ResourceBarrier(cmdList, _statsOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmdList->CopyResource(_statsReadback[plan.statsSlot], _statsOutput);
         ResourceBarrier(cmdList, _statsOutput, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        traceStage("stats.dispatch.end");
     }
 
     // Direction cache update, once per rendered frame
     if (plan.cacheUpdate)
     {
+        traceStage("direction-cache.dispatch.begin");
         ResourceBarrier(cmdList, _cacheColor[plan.newestCache], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         ResourceBarrier(cmdList, _cacheGeo[plan.newestCache], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -892,6 +931,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ResourceBarrier(cmdList, _cacheGeo[plan.newestCache], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        traceStage("direction-cache.dispatch.end");
     }
 
     PlanRecorded(plan);
@@ -906,12 +946,15 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     // Late latch, as close as possible to the reprojection itself
     if (pass.latch)
     {
+        traceStage("late-latch.dispatch.begin");
         cmdList->SetPipelineState(_latchPipeline);
         cmdList->Dispatch(1, 1, 1);
+        traceStage("late-latch.dispatch.end");
     }
 
     if (pass.warp && params.DepthWarp != 0)
     {
+        traceStage("depth-splat.dispatch.begin");
         // Doesn't depend on the latch, one barrier after both
         cmdList->SetPipelineState(_clearPipeline);
         cmdList->Dispatch(maskDispatchWidth, maskDispatchHeight, 1);
@@ -926,6 +969,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
 
         auto splatBarrier = CD3DX12_RESOURCE_BARRIER::UAV(_warpDepth);
         cmdList->ResourceBarrier(1, &splatBarrier);
+        traceStage("depth-splat.dispatch.end");
     }
     else if (pass.latch)
     {
@@ -935,12 +979,14 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
 
     if (pass.warp)
     {
+        traceStage("warp.dispatch.begin");
         cmdList->SetPipelineState(_pipelineState);
 
         UINT dispatchWidth = static_cast<UINT>((presentDesc.Width + InNumThreadsX - 1) / InNumThreadsX);
         UINT dispatchHeight = (presentDesc.Height + InNumThreadsY - 1) / InNumThreadsY;
 
         cmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
+        traceStage("warp.dispatch.end");
     }
 
     if (fakePresent)
@@ -958,6 +1004,7 @@ bool Reproject_Dx12::Record(ID3D12GraphicsCommandList* cmdList, ReprojectionPara
     ResourceBarrier(cmdList, _depthMask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
+    traceStage("record.exit");
     return true;
 }
 
