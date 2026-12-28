@@ -315,6 +315,36 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
     return { nullptr, std::move(lock) };
 }
 
+LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
+{
+    if (index < 0)
+        index = GetIndex();
+
+    const auto waitStart = GetTickCount64();
+    LOG_TRACE("[FGResourceLock] GetReprojectionResources lock.begin thread={} slot={} frame={}", GetCurrentThreadId(),
+              index, _frameCount);
+    LockedReprojectionResources result;
+    result.lock = std::shared_lock(_resourceMutex[index]);
+    LOG_TRACE("[FGResourceLock] GetReprojectionResources lock.acquired thread={} slot={} frame={} waitMs={}",
+              GetCurrentThreadId(), index, _frameCount, GetTickCount64() - waitStart);
+
+    auto& resources = _frameResources[index];
+    const auto findResource = [&resources](FG_ResourceType type) -> Dx12Resource*
+    {
+        auto it = resources.find(type);
+        return it == resources.end() ? nullptr : &it->second;
+    };
+
+    result.hudlessColor = findResource(FG_ResourceType::HudlessColor);
+    result.depth = findResource(FG_ResourceType::Depth);
+    result.velocity = findResource(FG_ResourceType::Velocity);
+    LOG_TRACE("[FGResourceLock] GetReprojectionResources lookup.complete thread={} slot={} frame={} hudless={} depth={} velocity={} entries={} lock-retained=true",
+              GetCurrentThreadId(), index, _frameCount, result.hudlessColor != nullptr, result.depth != nullptr,
+              result.velocity != nullptr, resources.size());
+
+    return result;
+}
+
 void IFGFeature_Dx12::NewFrame()
 {
     if (_waitingNewFrameData)
