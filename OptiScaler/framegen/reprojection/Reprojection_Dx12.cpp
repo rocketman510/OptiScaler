@@ -239,15 +239,26 @@ std::optional<double> Reprojection_Dx12::ReadGpuTime(void* commandQueue)
 bool Reprojection_Dx12::Present()
 {
     auto fIndex = GetIndex();
+    static const bool verboseTraceEnabled = []()
+    {
+        wchar_t value[2] {};
+        const auto length = GetEnvironmentVariableW(L"OPTISCALER_REPROJECTION_VERBOSE_TRACE", value, 2);
+        return length == 1 && value[0] == L'1';
+    }();
+    const bool traceThisFrame = verboseTraceEnabled && ((_frameCount & 0x3FF) == 0);
     const auto traceStage = [&](const char* stage)
-    { LOG_TRACE("[Reprojection] frame={} slot={} stage={}", _frameCount, fIndex, stage); };
+    {
+        if (traceThisFrame)
+            LOG_TRACE("[Reprojection] frame={} slot={} stage={}", _frameCount, fIndex, stage);
+    };
 
     traceStage("present.enter");
 
     traceStage("mouse-delta.read.begin");
     auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
     traceStage("mouse-delta.read.end");
-    LOG_TRACE("mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
+    if (traceThisFrame)
+        LOG_TRACE("mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
 
     traceStage("sim-timestamp.begin");
     _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
@@ -333,12 +344,19 @@ bool Reprojection_Dx12::Present()
         }
 
         traceStage("resources.end");
-        LOG_TRACE("[Reprojection] frame={} slot={} resourceLockMode={} "
-                  "hudless={} hudlessValidity={} depth={} depthValidity={} "
-                  "velocity={} velocityValidity={}",
-                  _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", hudless != nullptr,
-                  hudless ? (int) hudless->validity : -1, depth != nullptr, depth ? (int) depth->validity : -1,
-                  velocity != nullptr, velocity ? (int) velocity->validity : -1);
+        const auto resourceState = [](const Dx12Resource* resource) -> int
+        {
+            return resource ? static_cast<int>(resource->validity) + 1 : 0;
+        };
+        const int resourceStateCode = resourceState(hudless) | (resourceState(depth) << 3) |
+                                      (resourceState(velocity) << 6);
+        static std::atomic<int> previousResourceState { -1 };
+        const int oldResourceState = previousResourceState.exchange(resourceStateCode, std::memory_order_relaxed);
+        if (resourceStateCode != oldResourceState)
+            LOG_DEBUG("[Reprojection] resource state changed frame={} slot={} lockMode={} "
+                      "hudless={} depth={} velocity={}",
+                      _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", resourceState(hudless),
+                      resourceState(depth), resourceState(velocity));
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
@@ -360,8 +378,10 @@ bool Reprojection_Dx12::Present()
                 // The GPU waits for the camera of the next frame, not this present
                 bool cameraHeld = false;
                 const bool wantsGameCamera = _reproject->WantsGameCamera();
-                LOG_TRACE("[Reprojection] frame={} slot={} wantsGameCamera={} renderedCameraSeq={} waitMs={}",
-                          _frameCount, fIndex, wantsGameCamera, _cameraSeq[fIndex], Reproject::CameraWaitConfigMs());
+                if (traceThisFrame)
+                    LOG_TRACE("[Reprojection] frame={} slot={} wantsGameCamera={} renderedCameraSeq={} waitMs={}",
+                              _frameCount, fIndex, wantsGameCamera, _cameraSeq[fIndex],
+                              Reproject::CameraWaitConfigMs());
 
                 if (wantsGameCamera)
                 {
@@ -375,7 +395,8 @@ bool Reprojection_Dx12::Present()
                     traceStage("camera-gate.hold.begin");
                     cameraHeld =
                         _cameraGate->Hold(_gameCommandQueue, _cameraSeq[fIndex], Reproject::CameraWaitConfigMs());
-                    LOG_TRACE("[Reprojection] frame={} slot={} cameraGateHeld={}", _frameCount, fIndex, cameraHeld);
+                    if (traceThisFrame)
+                        LOG_TRACE("[Reprojection] frame={} slot={} cameraGateHeld={}", _frameCount, fIndex, cameraHeld);
                     traceStage("camera-gate.hold.end");
                 }
 
@@ -424,8 +445,9 @@ bool Reprojection_Dx12::Present()
                 const bool dispatchSucceeded = _reproject->Dispatch(
                     (IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(), hudless->state,
                     depth->GetResource(), depth->state, velocityResource, velocityState);
-                LOG_TRACE("[Reprojection] frame={} slot={} dispatchSucceeded={} bypassed={}", _frameCount, fIndex,
-                          dispatchSucceeded, _reproject->IsBypassed());
+                if (traceThisFrame)
+                    LOG_TRACE("[Reprojection] frame={} slot={} dispatchSucceeded={} bypassed={}", _frameCount, fIndex,
+                              dispatchSucceeded, _reproject->IsBypassed());
                 traceStage("reproject.dispatch.end");
 
                 _reprojectionActive = !_reproject->IsBypassed();
@@ -450,8 +472,9 @@ bool Reprojection_Dx12::Present()
     {
         traceStage("ui-submit.begin");
         const auto closeResult = _uiCommandList[fIndex]->Close();
-        LOG_TRACE("[Reprojection] frame={} slot={} uiCloseResult={:X}", _frameCount, fIndex,
-                  (unsigned int) closeResult);
+        if (traceThisFrame)
+            LOG_TRACE("[Reprojection] frame={} slot={} uiCloseResult={:X}", _frameCount, fIndex,
+                      (unsigned int) closeResult);
         if (closeResult == S_OK)
         {
             traceStage("ui-submit.execute.begin");
@@ -461,8 +484,9 @@ bool Reprojection_Dx12::Present()
 
         traceStage("ui-submit.signal.begin");
         const auto signalResult = _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
-        LOG_TRACE("[Reprojection] frame={} slot={} uiSignalResult={:X}", _frameCount, fIndex,
-                  (unsigned int) signalResult);
+        if (traceThisFrame)
+            LOG_TRACE("[Reprojection] frame={} slot={} uiSignalResult={:X}", _frameCount, fIndex,
+                      (unsigned int) signalResult);
         traceStage("ui-submit.signal.end");
         _uiCommandListResetted[fIndex] = false;
     }
