@@ -294,12 +294,22 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
     if (index < 0)
         index = GetIndex();
 
+    const auto waitStart = GetTickCount64();
+    LOG_TRACE("[FGResourceLock] GetResource lock.begin thread={} slot={} type={} frame={}", GetCurrentThreadId(),
+              index, (int) type, _frameCount);
     std::shared_lock lock(_resourceMutex[index]);
+    const auto waitMs = GetTickCount64() - waitStart;
+    LOG_TRACE("[FGResourceLock] GetResource lock.acquired thread={} slot={} type={} frame={} waitMs={}",
+              GetCurrentThreadId(), index, (int) type, _frameCount, waitMs);
 
     auto& resources = _frameResources[index];
 
     auto it = resources.find(type);
-    if (it != resources.end())
+    const bool found = it != resources.end();
+    LOG_TRACE("[FGResourceLock] GetResource lookup.complete thread={} slot={} type={} frame={} found={} entries={} lock-retained=true",
+              GetCurrentThreadId(), index, (int) type, _frameCount, found, resources.size());
+
+    if (found)
         return { &it->second, std::move(lock) };
 
     return { nullptr, std::move(lock) };
@@ -321,19 +331,31 @@ void IFGFeature_Dx12::NewFrame()
     if (_uiCommandListResetted[fIndex] && !SubmitUICommandList((UINT) fIndex))
         LOG_ERROR("Failed to submit pending UI command list for recycled slot {}", fIndex);
 
+    const auto waitStart = GetTickCount64();
+    LOG_TRACE("[FGResourceLock] NewFrame lock.begin thread={} slot={} frame={}", GetCurrentThreadId(), fIndex,
+              _frameCount);
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
+    LOG_TRACE("[FGResourceLock] NewFrame lock.acquired thread={} slot={} frame={} waitMs={}", GetCurrentThreadId(),
+              fIndex, _frameCount, GetTickCount64() - waitStart);
 
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
 
+    const auto entriesBeforeClear = _frameResources[fIndex].size();
     _frameResources[fIndex].clear();
     _lastFGFramePresentId = _fgFramePresentId;
+    LOG_TRACE("[FGResourceLock] NewFrame resources.cleared thread={} slot={} frame={} entriesBefore={}",
+              GetCurrentThreadId(), fIndex, _frameCount, entriesBeforeClear);
 }
 
 void IFGFeature_Dx12::ReleaseResourceCopies()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
+        const auto waitStart = GetTickCount64();
+        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies lock.begin thread={} slot={}", GetCurrentThreadId(), i);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
+        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies lock.acquired thread={} slot={} waitMs={}",
+                  GetCurrentThreadId(), i, GetTickCount64() - waitStart);
 
         bool released = false;
 
@@ -350,6 +372,9 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
         // Frame resources can point at the released copies
         if (released)
             _frameResources[i].clear();
+
+        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies slot.complete thread={} slot={} released={}",
+                  GetCurrentThreadId(), i, released);
     }
 
     _mvFlip.reset();
@@ -363,8 +388,15 @@ void IFGFeature_Dx12::ForgetDevice()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
+        const auto waitStart = GetTickCount64();
+        LOG_TRACE("[FGResourceLock] ForgetDevice lock.begin thread={} slot={}", GetCurrentThreadId(), i);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
+        LOG_TRACE("[FGResourceLock] ForgetDevice lock.acquired thread={} slot={} waitMs={}", GetCurrentThreadId(), i,
+                  GetTickCount64() - waitStart);
+        const auto entriesBeforeClear = _frameResources[i].size();
         _frameResources[i].clear();
+        LOG_TRACE("[FGResourceLock] ForgetDevice resources.cleared thread={} slot={} entriesBefore={}",
+                  GetCurrentThreadId(), i, entriesBeforeClear);
     }
 
     _device = nullptr;
