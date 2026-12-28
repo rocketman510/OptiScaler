@@ -57,7 +57,7 @@ void RawInputHook::PollingThreadLoop()
     RegisterHiddenWindow();
     LOG_TRACE("[ReprojectionInput] hidden window registration complete");
 
-    MSG msg;
+    MSG msg {};
 
     LOG_TRACE("[ReprojectionInput] message loop begin");
     while (isRunning && GetMessage(&msg, NULL, 0, 0) > 0)
