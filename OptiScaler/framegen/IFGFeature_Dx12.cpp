@@ -321,10 +321,6 @@ class ResourceLockDiagnostics
                        resource, held, writers, elapsed, ticket - 1);
                 _stalledCount.fetch_add(1, std::memory_order_relaxed);
                 _dumpMask.fetch_or(1u << slot, std::memory_order_release);
-                LOG_ERROR("[ReprojectionLockDiag] watchdog observed an unresolved read request thread={} slot={} "
-                          "frame={} resource={} after {} ms",
-                          threadId, slot, frame, magic_enum::enum_name(static_cast<FG_ResourceType>(resource)),
-                          elapsed);
             }
 
             const auto mask = _dumpMask.exchange(0, std::memory_order_acq_rel);
@@ -392,31 +388,36 @@ class ResourceLockDiagnostics
     void CompleteReader(uint32_t slot, uint32_t frame, uint32_t resource, uint32_t heldReaders,
                         uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
     {
+        bool tracked = false;
+        bool overlapped = false;
+        uint64_t candidateSince = 0;
+
+        if (heldReaders > 0)
+        {
+            auto& pending = _pendingReads[slot];
+            const auto ticket = sequence + 1;
+            if (pending.ticketPlusOne.load(std::memory_order_acquire) == ticket)
+            {
+                if (writerWaiters > 0)
+                    MarkOverlap(slot, ticket, writerWaiters);
+
+                uint64_t expected = ticket;
+                if (pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence,
+                                                                   std::memory_order_acq_rel))
+                {
+                    tracked = true;
+                    overlapped = pending.candidateTicketPlusOne.load(std::memory_order_acquire) == ticket;
+                    candidateSince = pending.candidateSinceMs.load(std::memory_order_relaxed);
+                    pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
+                    pending.ticketPlusOne.store(0, std::memory_order_release);
+                }
+            }
+        }
+
         Record(EventKind::ReadAcquired, frame, slot, static_cast<uint32_t>(Operation::GetResource), resource,
                heldReaders, writerWaiters, waitMs, sequence);
 
-        if (heldReaders == 0)
-            return;
-
-        auto& pending = _pendingReads[slot];
-        const auto ticket = sequence + 1;
-        if (pending.ticketPlusOne.load(std::memory_order_acquire) != ticket)
-            return;
-
-        if (writerWaiters > 0)
-            MarkOverlap(slot, ticket, writerWaiters);
-
-        uint64_t expected = ticket;
-        if (!pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence, std::memory_order_acq_rel))
-            return;
-
-        const auto candidate = pending.candidateTicketPlusOne.load(std::memory_order_acquire);
-        const auto candidateSince = pending.candidateSinceMs.load(std::memory_order_relaxed);
-        const bool overlapped = candidate == ticket;
-        pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
-        pending.ticketPlusOne.store(0, std::memory_order_release);
-
-        if (overlapped)
+        if (tracked && overlapped)
         {
             const auto now = GetTickCount64();
             Record(EventKind::OverlapResolved, frame, slot, static_cast<uint32_t>(Operation::GetResource), resource,
