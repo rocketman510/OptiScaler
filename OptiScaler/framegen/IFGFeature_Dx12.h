@@ -44,6 +44,14 @@ struct LockedDx12Resource
     explicit operator bool() const { return resource != nullptr; }
 };
 
+struct LockedReprojectionResources
+{
+    std::shared_lock<std::shared_mutex> lock;
+    Dx12Resource* hudlessColor = nullptr;
+    Dx12Resource* depth = nullptr;
+    Dx12Resource* velocity = nullptr;
+};
+
 class IFGFeature_Dx12 : public virtual IFGFeature
 {
   private:
@@ -158,6 +166,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     ID3D12GraphicsCommandList* GetSCCommandList(int index = -1);
 
     LockedDx12Resource GetResource(FG_ResourceType type, int index = -1);
+    LockedReprojectionResources GetReprojectionResources(int index = -1);
     ID3D12CommandQueue* GetCommandQueue();
 
     bool HasResource(FG_ResourceType type, int index = -1) override final;
