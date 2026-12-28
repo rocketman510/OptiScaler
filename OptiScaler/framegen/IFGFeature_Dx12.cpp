@@ -117,7 +117,8 @@ class ResourceLockDiagnostics
         target.elapsedMs.store(elapsedMs, std::memory_order_relaxed);
         target.relatedSequence.store(relatedSequence, std::memory_order_relaxed);
         target.instance.store(_instance, std::memory_order_relaxed);
-        target.threadId.store(threadIdOverride == 0 ? GetCurrentThreadId() : threadIdOverride,\n                              std::memory_order_relaxed);
+        target.threadId.store(threadIdOverride == 0 ? GetCurrentThreadId() : threadIdOverride,
+                              std::memory_order_relaxed);
         target.frame.store(frame, std::memory_order_relaxed);
         target.slot.store(slot, std::memory_order_relaxed);
         target.event.store(static_cast<uint32_t>(event), std::memory_order_relaxed);
