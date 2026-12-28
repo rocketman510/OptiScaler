@@ -344,7 +344,7 @@ bool Reprojection_Dx12::Present()
         }
 
         traceStage("resources.end");
-        const auto resourceState = [](const Dx12Resource* resource) -> int {
+        const auto resourceState = [](const Dx12Resource* resource) {
             return resource ? static_cast<int>(resource->validity) + 1 : 0;
         };
         const int resourceStateCode =
