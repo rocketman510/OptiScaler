@@ -6,6 +6,16 @@
 
 #include <atomic>
 
+class ResourceLockDiagnostics;
+
+enum class ResourceLockWriterKind : uint8_t
+{
+    NewFrame,
+    ReleaseResourceCopies,
+    ForgetDevice,
+    SetResource
+};
+
 #include <shaders/resource_flip/RF_Dx12.h>
 #include <shaders/hudless_compare/HC_Dx12.h>
 #include <shaders/render_ui/RUI_Dx12.h>
@@ -93,6 +103,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
     std::atomic<uint32_t> _resourceWriterWaiters[BUFFER_COUNT] {};
+    std::unique_ptr<ResourceLockDiagnostics> _resourceLockDiagnostics;
 
     std::unique_ptr<RF_Dx12> _mvFlip;
     std::unique_ptr<RF_Dx12> _depthFlip;
@@ -110,6 +121,10 @@ class IFGFeature_Dx12 : public virtual IFGFeature
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState);
     bool CopyResource(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source, ID3D12Resource** target,
                       D3D12_RESOURCE_STATES sourceState);
+
+    uint64_t BeginResourceWriterWait(int index, ResourceLockWriterKind writer);
+    void EndResourceWriterWait(int index, ResourceLockWriterKind writer, uint64_t waitStartMs);
+    void RecordReprojectionPresentExit(int index);
 
     void NewFrame() override final;
     bool WillFlip(const Dx12Resource* resource) const;
@@ -168,14 +183,15 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     ID3D12GraphicsCommandList* GetUICommandList(int index = -1);
     ID3D12GraphicsCommandList* GetSCCommandList(int index = -1);
 
-    LockedDx12Resource GetResource(FG_ResourceType type, int index = -1);
-    LockedReprojectionResources GetReprojectionResources(int index = -1);
+    LockedDx12Resource GetResource(FG_ResourceType type, int index = -1, bool traceLockOrder = false,
+                                   uint32_t callerHeldSharedLocks = 0);
+    LockedReprojectionResources GetReprojectionResources(int index = -1, bool traceLockOrder = false);
     ID3D12CommandQueue* GetCommandQueue();
 
     bool HasResource(FG_ResourceType type, int index = -1) override final;
 
     const Reproject* GetReproject() const override { return _reproject.get(); };
 
-    IFGFeature_Dx12() = default;
-    virtual ~IFGFeature_Dx12() = default;
+    IFGFeature_Dx12();
+    virtual ~IFGFeature_Dx12();
 };
