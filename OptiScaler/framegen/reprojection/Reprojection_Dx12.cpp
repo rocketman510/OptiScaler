@@ -239,6 +239,12 @@ std::optional<double> Reprojection_Dx12::ReadGpuTime(void* commandQueue)
 bool Reprojection_Dx12::Present()
 {
     auto fIndex = GetIndex();
+    const auto traceStage = [&](const char* stage)
+    {
+        LOG_TRACE("[Reprojection] frame={} slot={} stage={}", _frameCount, fIndex, stage);
+    };
+
+    traceStage("present.enter");
 
     auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
     LOG_TRACE("mouseDeltaSinceSim: x:{}, y:{}", mouseDeltaSinceSim.x, mouseDeltaSinceSim.y);
@@ -246,62 +252,90 @@ bool Reprojection_Dx12::Present()
     _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
 
     _reprojectionActive = IsActive();
+    traceStage("present.state-read");
 
     // 1. Dispatch custom UI and Hudless shaders
     if (Config::Instance()->FGDrawUIOverFG.value_or_default())
     {
+        traceStage("ui.begin");
         auto ui = GetResource(FG_ResourceType::UIColor, fIndex);
+        traceStage("ui.resource-read");
         if (ui && (ui->validity != FG_ResourceValidity::ValidNow))
         {
             if (_renderUI.get() == nullptr ||
                 Config::Instance()->FGUIPremultipliedAlpha.value_or_default() != _renderUI->IsPreMultipliedAlpha())
             {
+                traceStage("ui.renderer-create.begin");
                 _renderUI = std::make_unique<RUI_Dx12>("RenderUI", _device,
                                                        Config::Instance()->FGUIPremultipliedAlpha.value_or_default());
+                traceStage("ui.renderer-create.end");
             }
             else if (_renderUI->IsInit())
             {
+                traceStage("ui.command-list.begin");
                 auto commandList = GetSCCommandList(fIndex);
+                traceStage("ui.command-list.end");
                 _renderUI->Dispatch((IDXGISwapChain3*) _swapChain, commandList, ui->GetResource(), ui->state);
+                traceStage("ui.dispatch.end");
             }
         }
+        traceStage("ui.end");
     }
 
     if (IsActive() && !IsPaused())
     {
+        traceStage("resources.begin");
         auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
         auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+        traceStage("resources.end");
+
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
         {
             if (_reproject.get() == nullptr)
             {
+                traceStage("reproject.create.begin");
                 _reproject = std::make_unique<Reproject_Dx12>("Reproject", _device);
+                traceStage("reproject.create.end");
             }
             else if (_reproject->IsInit())
             {
+                traceStage("sc-command-list.acquire.begin");
                 auto commandList = GetSCCommandList(fIndex);
+                traceStage("sc-command-list.acquire.end");
 
                 ReprojectionParams params {};
 
                 // The GPU waits for the camera of the next frame, not this present
                 bool cameraHeld = false;
+                const bool wantsGameCamera = _reproject->WantsGameCamera();
+                LOG_TRACE("[Reprojection] frame={} slot={} wantsGameCamera={} renderedCameraSeq={} waitMs={}",
+                          _frameCount, fIndex, wantsGameCamera, _cameraSeq[fIndex], Reproject::CameraWaitConfigMs());
 
-                if (_reproject->WantsGameCamera())
+                if (wantsGameCamera)
                 {
                     if (_cameraGate == nullptr)
+                    {
+                        traceStage("camera-gate.create.begin");
                         _cameraGate = std::make_unique<CameraGate_Dx12>(_device);
+                        traceStage("camera-gate.create.end");
+                    }
 
+                    traceStage("camera-gate.hold.begin");
                     cameraHeld =
                         _cameraGate->Hold(_gameCommandQueue, _cameraSeq[fIndex], Reproject::CameraWaitConfigMs());
+                    LOG_TRACE("[Reprojection] frame={} slot={} cameraGateHeld={}", _frameCount, fIndex, cameraHeld);
+                    traceStage("camera-gate.hold.end");
                 }
 
                 FilloutData data {};
+                traceStage("fillout-data.begin");
                 FilloutReprojectionData(data, fIndex);
+                traceStage("fillout-data.end");
 
-                // The warp is set up for the camera the GPU waits for, without it the latch pass leaves the frame as
-                // it is
+                // The warp is set up for the camera the GPU waits for, without it the latch pass leaves the frame as it
+                // is
                 if (cameraHeld && !camerawait::Newer(data.newestCameraSeq, data.renderedCameraSeq))
                     data.newestCameraSeq = camerawait::Next(data.renderedCameraSeq);
                 data.depthWidth = (uint32_t) depth->width;
@@ -317,7 +351,7 @@ bool Reprojection_Dx12::Present()
 
                     data.hasMotionVectors = velocityResource != nullptr;
                     data.mvWidth = (uint32_t) velocity->width;
-                    data.mvHeight = velocity->height;
+                    data.mvHeight = (uint32_t) velocity->height;
 
                     // Not every input provides the size
                     if (velocityResource && (data.mvWidth == 0 || data.mvHeight == 0))
@@ -328,31 +362,69 @@ bool Reprojection_Dx12::Present()
                     }
                 }
 
+                traceStage("reproject.fillout-struct.begin");
                 _reproject->FilloutStruct(data, params);
+                traceStage("reproject.fillout-struct.end");
+
+                traceStage("camera-scan.begin");
                 CameraScan::OnReprojectionFrame(_reproject->WantsGameCamera(), _reproject->NewerCameraReliable());
-                _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(),
-                                     hudless->state, depth->GetResource(), depth->state, velocityResource,
-                                     velocityState);
+                traceStage("camera-scan.end");
+
+                traceStage("reproject.dispatch.begin");
+                const bool dispatchSucceeded =
+                    _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(),
+                                         hudless->state, depth->GetResource(), depth->state, velocityResource,
+                                         velocityState);
+                LOG_TRACE("[Reprojection] frame={} slot={} dispatchSucceeded={} bypassed={}", _frameCount, fIndex,
+                          dispatchSucceeded, _reproject->IsBypassed());
+                traceStage("reproject.dispatch.end");
 
                 _reprojectionActive = !_reproject->IsBypassed();
             }
+            else
+            {
+                traceStage("reproject.not-initialized");
+            }
         }
+        else
+        {
+            traceStage("resources.not-ready");
+        }
+    }
+    else
+    {
+        traceStage("present.inactive-or-paused");
     }
 
     // 2. Execute the populated command lists
     if (_uiCommandListResetted[fIndex])
     {
-        if (_uiCommandList[fIndex]->Close() == S_OK)
+        traceStage("ui-submit.begin");
+        const auto closeResult = _uiCommandList[fIndex]->Close();
+        LOG_TRACE("[Reprojection] frame={} slot={} uiCloseResult={:X}", _frameCount, fIndex,
+                  (unsigned int) closeResult);
+        if (closeResult == S_OK)
+        {
+            traceStage("ui-submit.execute.begin");
             _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_uiCommandList[fIndex]);
+            traceStage("ui-submit.execute.end");
+        }
 
-        _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
+        traceStage("ui-submit.signal.begin");
+        const auto signalResult = _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
+        LOG_TRACE("[Reprojection] frame={} slot={} uiSignalResult={:X}", _frameCount, fIndex,
+                  (unsigned int) signalResult);
+        traceStage("ui-submit.signal.end");
         _uiCommandListResetted[fIndex] = false;
     }
 
+    traceStage("sc-submit.begin");
     SubmitSCCommandList(fIndex);
+    traceStage("sc-submit.end");
 
     // Returning false usually means "I didn't present, the caller still needs to call original Present",
     // which aligns with standard pass-through logic if you are purely injecting shaders before Present.
+    traceStage("present.exit");
     return false;
 }
 
