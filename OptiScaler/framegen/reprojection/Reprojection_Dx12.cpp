@@ -289,9 +289,19 @@ bool Reprojection_Dx12::Present()
     if (IsActive() && !IsPaused())
     {
         traceStage("resources.begin");
+
+        traceStage("resource.hudless.get.begin");
         auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
+        traceStage("resource.hudless.get.end");
+
+        traceStage("resource.depth.get.begin");
         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
+        traceStage("resource.depth.get.end");
+
+        traceStage("resource.velocity.get.begin");
         auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+        traceStage("resource.velocity.get.end");
+
         traceStage("resources.end");
         LOG_TRACE("[Reprojection] frame={} slot={} resources "
                   "hudless={} hudlessValidity={} depth={} depthValidity={} "
