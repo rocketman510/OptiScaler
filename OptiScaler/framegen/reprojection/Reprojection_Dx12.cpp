@@ -327,7 +327,7 @@ bool Reprojection_Dx12::Present()
         if (useSingleResourceLock)
         {
             traceStage("resources.single-lock.begin");
-            lockedResources = GetReprojectionResources(fIndex);
+            lockedResources = GetReprojectionResources(fIndex, true);
             hudless = lockedResources.hudlessColor;
             depth = lockedResources.depth;
             velocity = lockedResources.velocity;
@@ -335,18 +335,24 @@ bool Reprojection_Dx12::Present()
         }
         else
         {
+            uint32_t heldSharedResourceLocks = 0;
+
             traceStage("resource.hudless.get.begin");
-            hudlessLock = GetResource(FG_ResourceType::HudlessColor, fIndex);
+            hudlessLock = GetResource(FG_ResourceType::HudlessColor, fIndex, true, heldSharedResourceLocks);
             hudless = hudlessLock.resource;
+            if (hudlessLock.lock.owns_lock())
+                ++heldSharedResourceLocks;
             traceStage("resource.hudless.get.end");
 
             traceStage("resource.depth.get.begin");
-            depthLock = GetResource(FG_ResourceType::Depth, fIndex);
+            depthLock = GetResource(FG_ResourceType::Depth, fIndex, true, heldSharedResourceLocks);
             depth = depthLock.resource;
+            if (depthLock.lock.owns_lock())
+                ++heldSharedResourceLocks;
             traceStage("resource.depth.get.end");
 
             traceStage("resource.velocity.get.begin");
-            velocityLock = GetResource(FG_ResourceType::Velocity, fIndex);
+            velocityLock = GetResource(FG_ResourceType::Velocity, fIndex, true, heldSharedResourceLocks);
             velocity = velocityLock.resource;
             traceStage("resource.velocity.get.end");
         }
@@ -503,6 +509,7 @@ bool Reprojection_Dx12::Present()
     // Returning false usually means "I didn't present, the caller still needs to call original Present",
     // which aligns with standard pass-through logic if you are purely injecting shaders before Present.
     traceStage("present.exit");
+    RecordReprojectionPresentExit(fIndex);
     return false;
 }
 
@@ -514,7 +521,9 @@ bool Reprojection_Dx12::SetResource(Dx12Resource* inputResource)
     auto fIndex = inputResource->frameIndex < 0 ? GetIndex() : inputResource->frameIndex;
     auto& type = inputResource->type;
 
+    const auto waitStartMs = BeginResourceWriterWait(fIndex, ResourceLockWriterKind::SetResource);
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
+    EndResourceWriterWait(fIndex, ResourceLockWriterKind::SetResource, waitStartMs);
 
     if (type == FG_ResourceType::HudlessColor)
     {
