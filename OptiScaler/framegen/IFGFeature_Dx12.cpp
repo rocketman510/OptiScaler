@@ -119,7 +119,6 @@ void IFGFeature_Dx12::SubmitSCCommandList(UINT index)
     if (closeResult == S_OK)
     {
         _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[index]);
-        LOG_TRACE("[D3D12Fence] SC execute.end slot={}", index);
         _scAllocatorFenceValues[index] = SignalSCFence();
     }
     else
@@ -579,7 +578,6 @@ void IFGFeature_Dx12::FlipResource(Dx12Resource* resource, int fIndex)
 
         if (result)
         {
-            LOG_TRACE("Setting {} from flip, index: {}", magic_enum::enum_name(type), fIndex);
             resource->validity = FG_ResourceValidity::UntilPresent;
             resource->copy = flipOutput;
             resource->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
