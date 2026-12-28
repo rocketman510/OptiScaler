@@ -1,0 +1,66 @@
+name: Reprojection diagnostics build
+
+on:
+  push:
+    branches:
+      - debug/reprojection-instrumentation
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Build optimized diagnostic DLL with symbols
+        run: msbuild .\OptiScaler.sln /m /p:Configuration=ReleaseDebug /p:Platform=x64 /verbosity:minimal
+
+      - name: Stage game DLL and debug symbols
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem .\x64 -Recurse -File -Filter OptiScaler.dll |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+
+          if (-not $dll) {
+            Get-ChildItem .\x64 -Recurse -File | Select-Object -First 100 FullName
+            throw "OptiScaler.dll was not produced."
+          }
+
+          New-Item -ItemType Directory -Path .\artifacts -Force | Out-Null
+          Copy-Item $dll.FullName .\artifacts\dxgi.dll
+
+          $pdb = Get-ChildItem .\x64 -Recurse -File -Filter OptiScaler.pdb |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+
+          if ($pdb) {
+            Copy-Item $pdb.FullName .\artifacts\OptiScaler.pdb
+          }
+
+          @"
+          Source commit: $env:GITHUB_SHA
+          Configuration: ReleaseDebug | x64
+          Injected filename: dxgi.dll
+          Symbols included: $([bool]$pdb)
+          "@ | Set-Content .\artifacts\BUILD-INFO.txt
+
+          Get-FileHash .\artifacts\dxgi.dll -Algorithm SHA256
+
+      - name: Upload diagnostic build
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: OptiScaler-reprojection-diagnostics-${{ github.sha }}
+          path: artifacts\*
+          if-no-files-found: error
+          compression-level: 0
