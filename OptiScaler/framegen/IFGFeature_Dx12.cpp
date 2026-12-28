@@ -285,7 +285,7 @@ ID3D12GraphicsCommandList* IFGFeature_Dx12::GetSCCommandList(int index)
     if (!_scCommandListResetted[index])
     {
         // Keeps the old behavior when the wait fails, callers can't handle a null list
-        const auto waitSucceeded = WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
+        WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
 
         auto result = _scCommandAllocator[index]->Reset();
 
