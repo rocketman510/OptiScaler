@@ -524,14 +524,11 @@ uint64_t IFGFeature_Dx12::BeginResourceWriterWait(int index, ResourceLockWriterK
 void IFGFeature_Dx12::EndResourceWriterWait(int index, ResourceLockWriterKind writer, uint64_t waitStartMs)
 {
     const auto waitMs = GetTickCount64() - waitStartMs;
-    if (_resourceLockDiagnostics)
-    {
-        _resourceLockDiagnostics->WriterAcquired(index, _frameCount, writer,
-                                                  _resourceWriterWaiters[index].load(std::memory_order_acquire),
-                                                  waitMs);
-    }
+    const auto remainingWaiters =
+        _resourceWriterWaiters[index].fetch_sub(1, std::memory_order_acq_rel) - 1;
 
-    _resourceWriterWaiters[index].fetch_sub(1, std::memory_order_release);
+    if (_resourceLockDiagnostics)
+        _resourceLockDiagnostics->WriterAcquired(index, _frameCount, writer, remainingWaiters, waitMs);
 
     if (waitMs >= 5)
         LOG_WARN("[FGResourceLock] exclusive resource lock waited {} ms thread={} slot={} writer={}", waitMs,
