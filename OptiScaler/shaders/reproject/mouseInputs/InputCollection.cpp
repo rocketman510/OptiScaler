@@ -22,7 +22,6 @@ void InputCollection::addNewDelta(InputDelta delta)
 {
     {
         const auto lockStart = Util::GetTimestamp();
-        LOG_TRACE("[ReprojectionInput] addNewDelta lock.begin delta=({}, {})", delta.x, delta.y);
         std::unique_lock<std::shared_mutex> lock(mutex);
         const auto lockWaitNs = Util::GetTimestamp() - lockStart;
         if (lockWaitNs > 1000000)
@@ -39,7 +38,6 @@ void InputCollection::addNewDelta(InputDelta delta)
     }
 
     const auto simLockStart = Util::GetTimestamp();
-    LOG_TRACE("[ReprojectionInput] addNewDelta sim-lock.begin");
     std::unique_lock<std::shared_mutex> lock(simDeltasMutex);
     const auto simLockWaitNs = Util::GetTimestamp() - simLockStart;
     if (simLockWaitNs > 1000000)
@@ -59,7 +57,6 @@ void InputCollection::startCollectingForFrame(uint64_t frameId)
 {
     {
         const auto lockStart = Util::GetTimestamp();
-        LOG_TRACE("[ReprojectionInput] startCollectingForFrame lock.begin frame={}", frameId);
         std::unique_lock<std::shared_mutex> lock(mutex);
         const auto lockWaitNs = Util::GetTimestamp() - lockStart;
         if (lockWaitNs > 1000000)
@@ -76,7 +73,6 @@ void InputCollection::startCollectingForFrame(uint64_t frameId)
     }
 
     const auto simLockStart = Util::GetTimestamp();
-    LOG_TRACE("[ReprojectionInput] startCollectingForFrame sim-lock.begin frame={}", frameId);
     std::unique_lock<std::shared_mutex> lock(simDeltasMutex);
     const auto simLockWaitNs = Util::GetTimestamp() - simLockStart;
     if (simLockWaitNs > 1000000)
@@ -90,10 +86,8 @@ void InputCollection::startCollectingForFrame(uint64_t frameId)
 InputDelta InputCollection::readDeltaSinceSim(uint64_t frameId)
 {
     const auto lockStart = Util::GetTimestamp();
-    LOG_TRACE("[ReprojectionInput] readDeltaSinceSim lock.begin frame={}", frameId);
     std::shared_lock<std::shared_mutex> lock(mutex);
     const auto lockWaitNs = Util::GetTimestamp() - lockStart;
-    LOG_TRACE("[ReprojectionInput] readDeltaSinceSim lock.acquired frame={} waitedNs={}", frameId, lockWaitNs);
 
     auto index = frameId % 8;
     return simToPresentDeltas[index];
