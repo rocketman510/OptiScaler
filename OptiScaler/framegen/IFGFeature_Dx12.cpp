@@ -357,6 +357,9 @@ class ResourceLockDiagnostics
                     DumpSlot(slot);
             }
 
+            if (mask != 0)
+                spdlog::default_logger()->flush();
+
             Sleep(25);
         }
     }
