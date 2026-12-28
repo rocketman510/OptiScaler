@@ -7,37 +7,462 @@
 #include <misc/DeferredRelease.h>
 
 #include <magic_enum.hpp>
+#include <array>
+#include <thread>
 
-namespace
+class ResourceLockDiagnostics
 {
-class PendingWriterGuard
-{
-    std::atomic<uint32_t>& waiters;
-    bool pending = true;
+    static constexpr uint64_t ReservedSequence = UINT64_MAX;
+    static constexpr size_t EventCapacity = 2048;
+    static constexpr uint64_t StallThresholdMs = 500;
 
-  public:
-    explicit PendingWriterGuard(std::atomic<uint32_t>& value) : waiters(value)
+    enum class EventKind : uint32_t
     {
-        waiters.fetch_add(1, std::memory_order_release);
+        ReadBegin,
+        ReadAcquired,
+        BatchReadBegin,
+        BatchReadAcquired,
+        WriterBegin,
+        WriterAcquired,
+        OverlapDetected,
+        OverlapResolved,
+        CycleSuspected,
+        PendingReadCollision,
+        PresentExit
+    };
+
+    enum class Operation : uint32_t
+    {
+        GetResource = 1,
+        GetReprojectionResources,
+        NewFrame,
+        ReleaseResourceCopies,
+        ForgetDevice,
+        SetResource
+    };
+
+    struct EventSlot
+    {
+        std::atomic<uint64_t> published { ReservedSequence };
+        std::atomic<uint64_t> timestampMs {};
+        std::atomic<uint64_t> elapsedMs {};
+        std::atomic<uint64_t> relatedSequence {};
+        std::atomic<uintptr_t> instance {};
+        std::atomic<uint32_t> threadId {};
+        std::atomic<uint32_t> frame {};
+        std::atomic<uint32_t> slot {};
+        std::atomic<uint32_t> event {};
+        std::atomic<uint32_t> operation {};
+        std::atomic<uint32_t> resource { UINT32_MAX };
+        std::atomic<uint32_t> heldReaders {};
+        std::atomic<uint32_t> writerWaiters {};
+    };
+
+    struct EventSnapshot
+    {
+        uint64_t sequence {};
+        uint64_t timestampMs {};
+        uint64_t elapsedMs {};
+        uint64_t relatedSequence {};
+        uintptr_t instance {};
+        uint32_t threadId {};
+        uint32_t frame {};
+        uint32_t slot {};
+        EventKind event {};
+        uint32_t operation {};
+        uint32_t resource { UINT32_MAX };
+        uint32_t heldReaders {};
+        uint32_t writerWaiters {};
+    };
+
+    struct PendingRead
+    {
+        std::atomic<uint64_t> ticketPlusOne {};
+        std::atomic<uint64_t> startedMs {};
+        std::atomic<uint64_t> candidateTicketPlusOne {};
+        std::atomic<uint64_t> candidateSinceMs {};
+        std::atomic<uint64_t> reportedTicketPlusOne {};
+        std::atomic<uint32_t> threadId {};
+        std::atomic<uint32_t> frame {};
+        std::atomic<uint32_t> resource { UINT32_MAX };
+        std::atomic<uint32_t> heldReaders {};
+    };
+
+    std::atomic<uint32_t>* _writerWaiters;
+    const uintptr_t _instance;
+    std::array<EventSlot, EventCapacity> _events {};
+    std::array<PendingRead, BUFFER_COUNT> _pendingReads {};
+    std::array<uint64_t, BUFFER_COUNT> _dumpCursors {};
+    std::atomic<uint64_t> _nextSequence {};
+    std::atomic<uint64_t> _overlapCount {};
+    std::atomic<uint64_t> _resolvedCount {};
+    std::atomic<uint64_t> _stalledCount {};
+    std::atomic<uint32_t> _dumpMask {};
+    std::atomic<bool> _stop {};
+    std::thread _worker;
+
+    uint64_t Record(EventKind event, uint32_t frame, uint32_t slot, uint32_t operation, uint32_t resource,
+                    uint32_t heldReaders, uint32_t writerWaiters, uint64_t elapsedMs = 0,
+                    uint64_t relatedSequence = UINT64_MAX)
+    {
+        const auto sequence = _nextSequence.fetch_add(1, std::memory_order_relaxed);
+        auto& target = _events[sequence % EventCapacity];
+
+        target.published.store(ReservedSequence, std::memory_order_release);
+        target.timestampMs.store(GetTickCount64(), std::memory_order_relaxed);
+        target.elapsedMs.store(elapsedMs, std::memory_order_relaxed);
+        target.relatedSequence.store(relatedSequence, std::memory_order_relaxed);
+        target.instance.store(_instance, std::memory_order_relaxed);
+        target.threadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        target.frame.store(frame, std::memory_order_relaxed);
+        target.slot.store(slot, std::memory_order_relaxed);
+        target.event.store(static_cast<uint32_t>(event), std::memory_order_relaxed);
+        target.operation.store(operation, std::memory_order_relaxed);
+        target.resource.store(resource, std::memory_order_relaxed);
+        target.heldReaders.store(heldReaders, std::memory_order_relaxed);
+        target.writerWaiters.store(writerWaiters, std::memory_order_relaxed);
+        target.published.store(sequence, std::memory_order_release);
+        return sequence;
     }
 
-    PendingWriterGuard(const PendingWriterGuard&) = delete;
-    PendingWriterGuard& operator=(const PendingWriterGuard&) = delete;
-
-    void acquired()
+    static uint32_t WriterOperation(ResourceLockWriterKind writer)
     {
-        if (pending)
+        return static_cast<uint32_t>(Operation::NewFrame) + static_cast<uint32_t>(writer);
+    }
+
+    void MarkOverlap(uint32_t slot, uint64_t ticketPlusOne, uint32_t writerCount)
+    {
+        auto& pending = _pendingReads[slot];
+        if (pending.ticketPlusOne.load(std::memory_order_acquire) != ticketPlusOne)
+            return;
+
+        uint64_t expected = 0;
+        if (!pending.candidateTicketPlusOne.compare_exchange_strong(expected, ticketPlusOne,
+                                                                    std::memory_order_acq_rel))
+            return;
+
+        const auto now = GetTickCount64();
+        pending.candidateSinceMs.store(now, std::memory_order_release);
+        const auto frame = pending.frame.load(std::memory_order_relaxed);
+        const auto resource = pending.resource.load(std::memory_order_relaxed);
+        const auto held = pending.heldReaders.load(std::memory_order_relaxed);
+        const auto started = pending.startedMs.load(std::memory_order_relaxed);
+
+        Record(EventKind::OverlapDetected, frame, slot, static_cast<uint32_t>(Operation::GetResource), resource,
+               held, writerCount, now >= started ? now - started : 0, ticketPlusOne - 1);
+        _overlapCount.fetch_add(1, std::memory_order_relaxed);
+        _dumpMask.fetch_or(1u << slot, std::memory_order_release);
+    }
+
+    static const char* EventName(EventKind event)
+    {
+        switch (event)
         {
-            waiters.fetch_sub(1, std::memory_order_release);
-            pending = false;
+        case EventKind::ReadBegin: return "read.begin";
+        case EventKind::ReadAcquired: return "read.acquired";
+        case EventKind::BatchReadBegin: return "batch-read.begin";
+        case EventKind::BatchReadAcquired: return "batch-read.acquired";
+        case EventKind::WriterBegin: return "writer.begin";
+        case EventKind::WriterAcquired: return "writer.acquired";
+        case EventKind::OverlapDetected: return "overlap.detected";
+        case EventKind::OverlapResolved: return "overlap.resolved";
+        case EventKind::CycleSuspected: return "cycle.suspected";
+        case EventKind::PendingReadCollision: return "pending-read.collision";
+        case EventKind::PresentExit: return "present.exit";
+        }
+        return "unknown";
+    }
+
+    static const char* OperationName(uint32_t operation)
+    {
+        switch (static_cast<Operation>(operation))
+        {
+        case Operation::GetResource: return "GetResource";
+        case Operation::GetReprojectionResources: return "GetReprojectionResources";
+        case Operation::NewFrame: return "NewFrame";
+        case Operation::ReleaseResourceCopies: return "ReleaseResourceCopies";
+        case Operation::ForgetDevice: return "ForgetDevice";
+        case Operation::SetResource: return "SetResource";
+        }
+        return "unknown";
+    }
+
+    bool ReadEvent(uint64_t sequence, EventSnapshot& snapshot) const
+    {
+        const auto& source = _events[sequence % EventCapacity];
+        if (source.published.load(std::memory_order_acquire) != sequence)
+            return false;
+
+        snapshot.sequence = sequence;
+        snapshot.timestampMs = source.timestampMs.load(std::memory_order_relaxed);
+        snapshot.elapsedMs = source.elapsedMs.load(std::memory_order_relaxed);
+        snapshot.relatedSequence = source.relatedSequence.load(std::memory_order_relaxed);
+        snapshot.instance = source.instance.load(std::memory_order_relaxed);
+        snapshot.threadId = source.threadId.load(std::memory_order_relaxed);
+        snapshot.frame = source.frame.load(std::memory_order_relaxed);
+        snapshot.slot = source.slot.load(std::memory_order_relaxed);
+        snapshot.event = static_cast<EventKind>(source.event.load(std::memory_order_relaxed));
+        snapshot.operation = source.operation.load(std::memory_order_relaxed);
+        snapshot.resource = source.resource.load(std::memory_order_relaxed);
+        snapshot.heldReaders = source.heldReaders.load(std::memory_order_relaxed);
+        snapshot.writerWaiters = source.writerWaiters.load(std::memory_order_relaxed);
+
+        return source.published.load(std::memory_order_acquire) == sequence;
+    }
+
+    void EmitEvent(const EventSnapshot& event)
+    {
+        const auto resourceName =
+            event.resource == UINT32_MAX
+                ? std::string_view("-")
+                : magic_enum::enum_name(static_cast<FG_ResourceType>(event.resource));
+
+        if (event.event == EventKind::OverlapDetected)
+        {
+            LOG_WARN("[REPROJECTION_LOCK_OVERLAP] seq={} timeMs={} slot={} frame={} thread={} resource={} "
+                     "heldReaders={} writerWaiters={} readAgeMs={} relatedSeq={}",
+                     event.sequence, event.timestampMs, event.slot, event.frame, event.threadId, resourceName,
+                     event.heldReaders, event.writerWaiters, event.elapsedMs, event.relatedSequence);
+            return;
+        }
+
+        if (event.event == EventKind::OverlapResolved)
+        {
+            LOG_WARN("[REPROJECTION_LOCK_OVERLAP_RESOLVED] seq={} timeMs={} slot={} frame={} thread={} resource={} "
+                     "heldReaders={} writerWaiters={} overlapDurationMs={} relatedSeq={}",
+                     event.sequence, event.timestampMs, event.slot, event.frame, event.threadId, resourceName,
+                     event.heldReaders, event.writerWaiters, event.elapsedMs, event.relatedSequence);
+            return;
+        }
+
+        if (event.event == EventKind::CycleSuspected)
+        {
+            LOG_ERROR("[REPROJECTION_LOCK_CYCLE_SUSPECTED] slot={} frame={} thread={} resource={} heldReaders={} "
+                      "writerWaiters={} stalledMs={} overlaps={} resolved={} stalls={} relatedSeq={}",
+                      event.slot, event.frame, event.threadId, resourceName, event.heldReaders, event.writerWaiters,
+                      event.elapsedMs, _overlapCount.load(std::memory_order_relaxed),
+                      _resolvedCount.load(std::memory_order_relaxed), _stalledCount.load(std::memory_order_relaxed),
+                      event.relatedSequence);
+            return;
+        }
+
+        LOG_WARN("[ReprojectionLockDiag] seq={} timeMs={} slot={} frame={} thread={} event={} operation={} "
+                 "resource={} heldReaders={} writerWaiters={} elapsedMs={} relatedSeq={}",
+                 event.sequence, event.timestampMs, event.slot, event.frame, event.threadId, EventName(event.event),
+                 OperationName(event.operation), resourceName, event.heldReaders, event.writerWaiters,
+                 event.elapsedMs, event.relatedSequence);
+    }
+
+    void DumpSlot(uint32_t slot)
+    {
+        const auto end = _nextSequence.load(std::memory_order_acquire);
+        auto begin = _dumpCursors[slot];
+        constexpr uint64_t MaxEventsPerDump = 256;
+
+        if (end > begin && end - begin > EventCapacity)
+            begin = end - EventCapacity;
+
+        if (end > begin && end - begin > MaxEventsPerDump)
+        {
+            const auto dropped = end - begin - MaxEventsPerDump;
+            begin = end - MaxEventsPerDump;
+            LOG_WARN("[ReprojectionLockDiag] history truncated slot={} omittedSequenceCount={}", slot, dropped);
+        }
+
+        for (auto sequence = begin; sequence < end; ++sequence)
+        {
+            EventSnapshot event {};
+            if (ReadEvent(sequence, event) && event.slot == slot)
+                EmitEvent(event);
+        }
+
+        _dumpCursors[slot] = end;
+    }
+
+    void Watchdog()
+    {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+
+        while (!_stop.load(std::memory_order_acquire))
+        {
+            const auto now = GetTickCount64();
+
+            for (uint32_t slot = 0; slot < BUFFER_COUNT; ++slot)
+            {
+                auto& pending = _pendingReads[slot];
+                const auto ticket = pending.ticketPlusOne.load(std::memory_order_acquire);
+                if (ticket == 0 || ticket == ReservedSequence)
+                    continue;
+
+                if (pending.candidateTicketPlusOne.load(std::memory_order_acquire) != ticket)
+                    continue;
+
+                const auto candidateSince = pending.candidateSinceMs.load(std::memory_order_acquire);
+                if (candidateSince == 0 || now < candidateSince || now - candidateSince < StallThresholdMs)
+                    continue;
+
+                if (_writerWaiters[slot].load(std::memory_order_acquire) == 0)
+                    continue;
+
+                uint64_t expected = 0;
+                if (!pending.reportedTicketPlusOne.compare_exchange_strong(expected, ticket,
+                                                                           std::memory_order_acq_rel))
+                    continue;
+
+                const auto frame = pending.frame.load(std::memory_order_relaxed);
+                const auto resource = pending.resource.load(std::memory_order_relaxed);
+                const auto held = pending.heldReaders.load(std::memory_order_relaxed);
+                const auto threadId = pending.threadId.load(std::memory_order_relaxed);
+                const auto writers = _writerWaiters[slot].load(std::memory_order_acquire);
+                const auto elapsed = now - candidateSince;
+
+                Record(EventKind::CycleSuspected, frame, slot, static_cast<uint32_t>(Operation::GetResource),
+                       resource, held, writers, elapsed, ticket - 1);
+                _stalledCount.fetch_add(1, std::memory_order_relaxed);
+                _dumpMask.fetch_or(1u << slot, std::memory_order_release);
+                LOG_ERROR("[ReprojectionLockDiag] watchdog observed an unresolved read request thread={} slot={} "
+                          "frame={} resource={} after {} ms",
+                          threadId, slot, frame, magic_enum::enum_name(static_cast<FG_ResourceType>(resource)),
+                          elapsed);
+            }
+
+            const auto mask = _dumpMask.exchange(0, std::memory_order_acq_rel);
+            for (uint32_t slot = 0; slot < BUFFER_COUNT; ++slot)
+            {
+                if ((mask & (1u << slot)) != 0)
+                    DumpSlot(slot);
+            }
+
+            Sleep(25);
         }
     }
 
-    ~PendingWriterGuard() { acquired(); }
-};
-} // namespace
+  public:
+    explicit ResourceLockDiagnostics(std::atomic<uint32_t>* writerWaiters)
+        : _writerWaiters(writerWaiters), _instance(0)
+    {
+        _worker = std::thread(&ResourceLockDiagnostics::Watchdog, this);
+        SetThreadPriority(_worker.native_handle(), THREAD_PRIORITY_LOWEST);
+    }
 
-ID3D12CommandQueue* IFGFeature_Dx12::GetCommandQueue() { return _gameCommandQueue; }
+    ~ResourceLockDiagnostics()
+    {
+        _stop.store(true, std::memory_order_release);
+        if (_worker.joinable())
+            _worker.join();
+    }
+
+    uint64_t BeginReader(uint32_t slot, uint32_t frame, uint32_t resource, uint32_t heldReaders,
+                         uint32_t writerWaiters)
+    {
+        const auto sequence = Record(EventKind::ReadBegin, frame, slot, static_cast<uint32_t>(Operation::GetResource),
+                                     resource, heldReaders, writerWaiters);
+
+        if (heldReaders == 0)
+            return sequence;
+
+        auto& pending = _pendingReads[slot];
+        uint64_t expected = 0;
+        if (!pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence, std::memory_order_acq_rel))
+        {
+            Record(EventKind::PendingReadCollision, frame, slot, static_cast<uint32_t>(Operation::GetResource),
+                   resource, heldReaders, writerWaiters, 0, sequence);
+            return sequence;
+        }
+
+        const auto now = GetTickCount64();
+        pending.startedMs.store(now, std::memory_order_relaxed);
+        pending.candidateSinceMs.store(0, std::memory_order_relaxed);
+        pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
+        pending.reportedTicketPlusOne.store(0, std::memory_order_relaxed);
+        pending.threadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        pending.frame.store(frame, std::memory_order_relaxed);
+        pending.resource.store(resource, std::memory_order_relaxed);
+        pending.heldReaders.store(heldReaders, std::memory_order_relaxed);
+        pending.ticketPlusOne.store(sequence + 1, std::memory_order_release);
+
+        if (writerWaiters > 0)
+            MarkOverlap(slot, sequence + 1, writerWaiters);
+
+        return sequence;
+    }
+
+    void CompleteReader(uint32_t slot, uint32_t frame, uint32_t resource, uint32_t heldReaders,
+                        uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
+    {
+        Record(EventKind::ReadAcquired, frame, slot, static_cast<uint32_t>(Operation::GetResource), resource,
+               heldReaders, writerWaiters, waitMs, sequence);
+
+        if (heldReaders == 0)
+            return;
+
+        auto& pending = _pendingReads[slot];
+        const auto ticket = sequence + 1;
+        if (pending.ticketPlusOne.load(std::memory_order_acquire) != ticket)
+            return;
+
+        if (writerWaiters > 0)
+            MarkOverlap(slot, ticket, writerWaiters);
+
+        uint64_t expected = ticket;
+        if (!pending.ticketPlusOne.compare_exchange_strong(expected, ReservedSequence, std::memory_order_acq_rel))
+            return;
+
+        const auto candidate = pending.candidateTicketPlusOne.load(std::memory_order_acquire);
+        const auto candidateSince = pending.candidateSinceMs.load(std::memory_order_relaxed);
+        const bool overlapped = candidate == ticket;
+        pending.candidateTicketPlusOne.store(0, std::memory_order_relaxed);
+        pending.ticketPlusOne.store(0, std::memory_order_release);
+
+        if (overlapped)
+        {
+            const auto now = GetTickCount64();
+            Record(EventKind::OverlapResolved, frame, slot, static_cast<uint32_t>(Operation::GetResource), resource,
+                   heldReaders, writerWaiters, now >= candidateSince ? now - candidateSince : 0, sequence);
+            _resolvedCount.fetch_add(1, std::memory_order_relaxed);
+            _dumpMask.fetch_or(1u << slot, std::memory_order_release);
+        }
+    }
+
+    uint64_t BeginBatchRead(uint32_t slot, uint32_t frame, uint32_t writerWaiters)
+    {
+        return Record(EventKind::BatchReadBegin, frame, slot,
+                      static_cast<uint32_t>(Operation::GetReprojectionResources), UINT32_MAX, 0, writerWaiters);
+    }
+
+    void CompleteBatchRead(uint32_t slot, uint32_t frame, uint32_t writerWaiters, uint64_t sequence, uint64_t waitMs)
+    {
+        Record(EventKind::BatchReadAcquired, frame, slot,
+               static_cast<uint32_t>(Operation::GetReprojectionResources), UINT32_MAX, 0, writerWaiters, waitMs,
+               sequence);
+    }
+
+    void WriterBegin(uint32_t slot, uint32_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters)
+    {
+        const auto operation = WriterOperation(writer);
+        Record(EventKind::WriterBegin, frame, slot, operation, UINT32_MAX, 0, writerWaiters);
+
+        const auto ticket = _pendingReads[slot].ticketPlusOne.load(std::memory_order_acquire);
+        if (ticket != 0 && ticket != ReservedSequence)
+            MarkOverlap(slot, ticket, writerWaiters);
+    }
+
+    void WriterAcquired(uint32_t slot, uint32_t frame, ResourceLockWriterKind writer, uint32_t writerWaiters,
+                        uint64_t waitMs)
+    {
+        Record(EventKind::WriterAcquired, frame, slot, WriterOperation(writer), UINT32_MAX, 0, writerWaiters,
+               waitMs);
+    }
+
+    void PresentExit(uint32_t slot, uint32_t frame)
+    {
+        Record(EventKind::PresentExit, frame, slot, static_cast<uint32_t>(Operation::GetResource), UINT32_MAX, 0,
+               _writerWaiters[slot].load(std::memory_order_acquire));
+    }
+};
+
+
+ { return _gameCommandQueue; }
 
 bool IFGFeature_Dx12::HasResource(FG_ResourceType type, int index)
 {
@@ -303,21 +728,29 @@ ID3D12GraphicsCommandList* IFGFeature_Dx12::GetSCCommandList(int index)
     return _scCommandList[index];
 }
 
-LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
+LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index, bool traceLockOrder,
+                                                                          uint32_t callerHeldSharedLocks)
 {
     if (index < 0)
         index = GetIndex();
 
-    if (_resourceWriterWaiters[index].load(std::memory_order_acquire) != 0)
-        LOG_WARN("[FGResourceLock] GetResource requested while a writer is waiting thread={} slot={} type={} frame={}",
-                 GetCurrentThreadId(), index, (int) type, _frameCount);
+    const auto writerWaitersBefore = _resourceWriterWaiters[index].load(std::memory_order_acquire);
+    const auto readSequence =
+        (_resourceLockDiagnostics && traceLockOrder)
+            ? _resourceLockDiagnostics->BeginReader(index, _frameCount, static_cast<uint32_t>(type),
+                                                    callerHeldSharedLocks, writerWaitersBefore)
+            : UINT64_MAX;
 
     const auto waitStart = GetTickCount64();
     std::shared_lock lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
-    if (waitMs >= 5)
-        LOG_WARN("[FGResourceLock] GetResource lock waited {} ms thread={} slot={} type={} frame={}", waitMs,
-                 GetCurrentThreadId(), index, (int) type, _frameCount);
+
+    if (_resourceLockDiagnostics && traceLockOrder)
+    {
+        _resourceLockDiagnostics->CompleteReader(
+            index, _frameCount, static_cast<uint32_t>(type), callerHeldSharedLocks,
+            _resourceWriterWaiters[index].load(std::memory_order_acquire), readSequence, waitMs);
+    }
 
     auto& resources = _frameResources[index];
 
@@ -330,23 +763,27 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
     return { nullptr, std::move(lock) };
 }
 
-LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
+LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index, bool traceLockOrder)
 {
     if (index < 0)
         index = GetIndex();
 
-    if (_resourceWriterWaiters[index].load(std::memory_order_acquire) != 0)
-        LOG_WARN("[FGResourceLock] reprojection resource read requested while a writer is waiting "
-                 "thread={} slot={} frame={}",
-                 GetCurrentThreadId(), index, _frameCount);
+    const auto writerWaitersBefore = _resourceWriterWaiters[index].load(std::memory_order_acquire);
+    const auto readSequence =
+        (_resourceLockDiagnostics && traceLockOrder)
+            ? _resourceLockDiagnostics->BeginBatchRead(index, _frameCount, writerWaitersBefore)
+            : UINT64_MAX;
 
     const auto waitStart = GetTickCount64();
     LockedReprojectionResources result;
     result.lock = std::shared_lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
-    if (waitMs >= 5)
-        LOG_WARN("[FGResourceLock] reprojection resource read lock waited {} ms thread={} slot={} frame={}", waitMs,
-                 GetCurrentThreadId(), index, _frameCount);
+
+    if (_resourceLockDiagnostics && traceLockOrder)
+    {
+        _resourceLockDiagnostics->CompleteBatchRead(
+            index, _frameCount, _resourceWriterWaiters[index].load(std::memory_order_acquire), readSequence, waitMs);
+    }
 
     auto& resources = _frameResources[index];
     const auto findResource = [&resources](FG_ResourceType type) -> Dx12Resource*
@@ -378,13 +815,9 @@ void IFGFeature_Dx12::NewFrame()
     if (_uiCommandListResetted[fIndex] && !SubmitUICommandList((UINT) fIndex))
         LOG_ERROR("Failed to submit pending UI command list for recycled slot {}", fIndex);
 
-    PendingWriterGuard pendingWriter(_resourceWriterWaiters[fIndex]);
-    const auto waitStart = GetTickCount64();
+    const auto waitStartMs = BeginResourceWriterWait(fIndex, ResourceLockWriterKind::NewFrame);
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
-    pendingWriter.acquired();
-    const auto waitMs = GetTickCount64() - waitStart;
-    if (waitMs >= 5)
-        LOG_WARN("[FGResourceLock] NewFrame waited {} ms for slot {} at frame {}", waitMs, fIndex, _frameCount);
+    EndResourceWriterWait(fIndex, ResourceLockWriterKind::NewFrame, waitStartMs);
 
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
 
@@ -396,13 +829,9 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
-        PendingWriterGuard pendingWriter(_resourceWriterWaiters[i]);
-        const auto waitStart = GetTickCount64();
+        const auto waitStartMs = BeginResourceWriterWait(i, ResourceLockWriterKind::ReleaseResourceCopies);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
-        pendingWriter.acquired();
-        const auto waitMs = GetTickCount64() - waitStart;
-        if (waitMs >= 5)
-            LOG_WARN("[FGResourceLock] ReleaseResourceCopies waited {} ms for slot {}", waitMs, i);
+        EndResourceWriterWait(i, ResourceLockWriterKind::ReleaseResourceCopies, waitStartMs);
 
         bool released = false;
 
@@ -432,13 +861,9 @@ void IFGFeature_Dx12::ForgetDevice()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
-        PendingWriterGuard pendingWriter(_resourceWriterWaiters[i]);
-        const auto waitStart = GetTickCount64();
+        const auto waitStartMs = BeginResourceWriterWait(i, ResourceLockWriterKind::ForgetDevice);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
-        pendingWriter.acquired();
-        const auto waitMs = GetTickCount64() - waitStart;
-        if (waitMs >= 5)
-            LOG_WARN("[FGResourceLock] ForgetDevice waited {} ms for slot {}", waitMs, i);
+        EndResourceWriterWait(i, ResourceLockWriterKind::ForgetDevice, waitStartMs);
         _frameResources[i].clear();
     }
 
