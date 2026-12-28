@@ -366,8 +366,8 @@ bool Reprojection_Dx12::Present()
         if (resourceStateCode != oldResourceState)
             LOG_DEBUG("[Reprojection] resource state changed frame={} slot={} lockMode={} "
                       "hudless={} depth={} velocity={}",
-                      _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", resourceState(hudless),
-                      resourceState(depth), resourceState(velocity));
+                      _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", GetReprojectionResourceState(hudless),
+                      GetReprojectionResourceState(depth), GetReprojectionResourceState(velocity));
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
