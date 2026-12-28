@@ -8,6 +8,38 @@
 
 #include <magic_enum.hpp>
 
+namespace
+{
+class PendingWriterGuard
+{
+    std::atomic<uint32_t>& waiters;
+    bool pending = true;
+
+  public:
+    explicit PendingWriterGuard(std::atomic<uint32_t>& value) : waiters(value)
+    {
+        waiters.fetch_add(1, std::memory_order_release);
+    }
+
+    PendingWriterGuard(const PendingWriterGuard&) = delete;
+    PendingWriterGuard& operator=(const PendingWriterGuard&) = delete;
+
+    void acquired()
+    {
+        if (pending)
+        {
+            waiters.fetch_sub(1, std::memory_order_release);
+            pending = false;
+        }
+    }
+
+    ~PendingWriterGuard()
+    {
+        acquired();
+    }
+};
+} // namespace
+
 ID3D12CommandQueue* IFGFeature_Dx12::GetCommandQueue() { return _gameCommandQueue; }
 
 bool IFGFeature_Dx12::HasResource(FG_ResourceType type, int index)
@@ -32,7 +64,6 @@ bool IFGFeature_Dx12::WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64
     if (completedValue >= value)
         return true;
 
-    LOG_TRACE("[D3D12Fence] wait.begin fence={:X} target={} completed={}", (size_t) fence, value, completedValue);
     auto result = fence->SetEventOnCompletion(value, event);
     if (FAILED(result))
     {
@@ -45,8 +76,9 @@ bool IFGFeature_Dx12::WaitForFenceValue(ID3D12Fence* fence, HANDLE event, UINT64
     const auto waitResult = WaitForSingleObject(event, 5000);
     const auto elapsedMs = GetTickCount64() - waitStarted;
     const auto completedAfterWait = fence->GetCompletedValue();
-    LOG_TRACE("[D3D12Fence] wait.end fence={:X} target={} completed={} result={:X} elapsedMs={}", (size_t) fence, value,
-              completedAfterWait, waitResult, elapsedMs);
+    if (elapsedMs >= 50)
+        LOG_WARN("[D3D12Fence] wait took {} ms fence={:X} target={} completed={}", elapsedMs, (size_t) fence, value,
+                 completedAfterWait);
     if (waitResult != WAIT_OBJECT_0)
     {
         LOG_ERROR("Fence wait failed. fence {}, completed {}, waitResult {:X}", value, completedAfterWait, waitResult);
@@ -65,10 +97,7 @@ UINT64 IFGFeature_Dx12::SignalSCFence()
 
     // Values must reach the queue in order
     const auto value = ++_scFenceValue;
-    LOG_TRACE("[D3D12Fence] SC signal.begin queue={:X} fence={:X} value={}", (size_t) _gameCommandQueue,
-              (size_t) _scFence, value);
     auto result = _gameCommandQueue->Signal(_scFence, value);
-    LOG_TRACE("[D3D12Fence] SC signal.end value={} result={:X}", value, (UINT) result);
 
     if (FAILED(result))
     {
@@ -85,17 +114,13 @@ void IFGFeature_Dx12::SubmitSCCommandList(UINT index)
         return;
 
     LOG_DEBUG("Executing _scCommandList[{}]: {:X}", index, (size_t) _scCommandList[index]);
-    LOG_TRACE("[D3D12Fence] SC submit.begin slot={} list={:X}", index, (size_t) _scCommandList[index]);
     const auto closeResult = _scCommandList[index]->Close();
-    LOG_TRACE("[D3D12Fence] SC close.end slot={} result={:X}", index, (UINT) closeResult);
 
     if (closeResult == S_OK)
     {
-        LOG_TRACE("[D3D12Fence] SC execute.begin slot={} queue={:X}", index, (size_t) _gameCommandQueue);
         _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[index]);
         LOG_TRACE("[D3D12Fence] SC execute.end slot={}", index);
         _scAllocatorFenceValues[index] = SignalSCFence();
-        LOG_TRACE("[D3D12Fence] SC submit.end slot={} fenceValue={}", index, _scAllocatorFenceValues[index]);
     }
     else
     {
@@ -260,20 +285,13 @@ ID3D12GraphicsCommandList* IFGFeature_Dx12::GetSCCommandList(int index)
     if (!_scCommandListResetted[index])
     {
         // Keeps the old behavior when the wait fails, callers can't handle a null list
-        LOG_TRACE("[D3D12Fence] SC allocator reuse.begin slot={} fenceValue={}", index, _scAllocatorFenceValues[index]);
         const auto waitSucceeded = WaitForFenceValue(_scFence, _scFenceEvent, _scAllocatorFenceValues[index]);
-        LOG_TRACE("[D3D12Fence] SC allocator reuse.wait-returned slot={} success={} completed={}", index, waitSucceeded,
-                  _scFence ? _scFence->GetCompletedValue() : 0);
 
-        LOG_TRACE("[D3D12Fence] SC allocator reset.begin slot={}", index);
         auto result = _scCommandAllocator[index]->Reset();
-        LOG_TRACE("[D3D12Fence] SC allocator reset.end slot={} result={:X}", index, (UINT) result);
 
         if (result == S_OK)
         {
-            LOG_TRACE("[D3D12Fence] SC command-list reset.begin slot={}", index);
             result = _scCommandList[index]->Reset(_scCommandAllocator[index], nullptr);
-            LOG_TRACE("[D3D12Fence] SC command-list reset.end slot={} result={:X}", index, (UINT) result);
 
             if (result == S_OK)
                 _scCommandListResetted[index] = true;
@@ -294,22 +312,21 @@ LockedDx12Resource IFGFeature_Dx12::GetResource(FG_ResourceType type, int index)
     if (index < 0)
         index = GetIndex();
 
+    if (_resourceWriterWaiters[index].load(std::memory_order_acquire) != 0)
+        LOG_WARN("[FGResourceLock] GetResource requested while a writer is waiting thread={} slot={} type={} frame={}",
+                 GetCurrentThreadId(), index, (int) type, _frameCount);
+
     const auto waitStart = GetTickCount64();
-    LOG_TRACE("[FGResourceLock] GetResource lock.begin thread={} slot={} "
-              "type={} frame={}",
-              GetCurrentThreadId(), index, (int) type, _frameCount);
     std::shared_lock lock(_resourceMutex[index]);
     const auto waitMs = GetTickCount64() - waitStart;
-    LOG_TRACE("[FGResourceLock] GetResource lock.acquired thread={} slot={} type={} frame={} waitMs={}",
-              GetCurrentThreadId(), index, (int) type, _frameCount, waitMs);
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] GetResource lock waited {} ms thread={} slot={} type={} frame={}", waitMs,
+                 GetCurrentThreadId(), index, (int) type, _frameCount);
 
     auto& resources = _frameResources[index];
 
     auto it = resources.find(type);
     const bool found = it != resources.end();
-    LOG_TRACE("[FGResourceLock] GetResource lookup.complete thread={} slot={} "
-              "type={} frame={} found={} entries={} lock-retained=true",
-              GetCurrentThreadId(), index, (int) type, _frameCount, found, resources.size());
 
     if (found)
         return { &it->second, std::move(lock) };
@@ -322,13 +339,17 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
     if (index < 0)
         index = GetIndex();
 
+    if (_resourceWriterWaiters[index].load(std::memory_order_acquire) != 0)
+        LOG_WARN("[FGResourceLock] reprojection resource read requested while a writer is waiting thread={} slot={} frame={}",
+                 GetCurrentThreadId(), index, _frameCount);
+
     const auto waitStart = GetTickCount64();
-    LOG_TRACE("[FGResourceLock] GetReprojectionResources lock.begin thread={} slot={} frame={}", GetCurrentThreadId(),
-              index, _frameCount);
     LockedReprojectionResources result;
     result.lock = std::shared_lock(_resourceMutex[index]);
-    LOG_TRACE("[FGResourceLock] GetReprojectionResources lock.acquired thread={} slot={} frame={} waitMs={}",
-              GetCurrentThreadId(), index, _frameCount, GetTickCount64() - waitStart);
+    const auto waitMs = GetTickCount64() - waitStart;
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] reprojection resource read lock waited {} ms thread={} slot={} frame={}", waitMs,
+                 GetCurrentThreadId(), index, _frameCount);
 
     auto& resources = _frameResources[index];
     const auto findResource = [&resources](FG_ResourceType type) -> Dx12Resource*
@@ -340,10 +361,6 @@ LockedReprojectionResources IFGFeature_Dx12::GetReprojectionResources(int index)
     result.hudlessColor = findResource(FG_ResourceType::HudlessColor);
     result.depth = findResource(FG_ResourceType::Depth);
     result.velocity = findResource(FG_ResourceType::Velocity);
-    LOG_TRACE("[FGResourceLock] GetReprojectionResources lookup.complete "
-              "thread={} slot={} frame={} hudless={} depth={} velocity={} entries={} lock-retained=true",
-              GetCurrentThreadId(), index, _frameCount, result.hudlessColor != nullptr, result.depth != nullptr,
-              result.velocity != nullptr, resources.size());
 
     return result;
 }
@@ -364,31 +381,31 @@ void IFGFeature_Dx12::NewFrame()
     if (_uiCommandListResetted[fIndex] && !SubmitUICommandList((UINT) fIndex))
         LOG_ERROR("Failed to submit pending UI command list for recycled slot {}", fIndex);
 
+    PendingWriterGuard pendingWriter(_resourceWriterWaiters[fIndex]);
     const auto waitStart = GetTickCount64();
-    LOG_TRACE("[FGResourceLock] NewFrame lock.begin thread={} slot={} frame={}", GetCurrentThreadId(), fIndex,
-              _frameCount);
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
-    LOG_TRACE("[FGResourceLock] NewFrame lock.acquired thread={} slot={} frame={} waitMs={}", GetCurrentThreadId(),
-              fIndex, _frameCount, GetTickCount64() - waitStart);
+    pendingWriter.acquired();
+    const auto waitMs = GetTickCount64() - waitStart;
+    if (waitMs >= 5)
+        LOG_WARN("[FGResourceLock] NewFrame waited {} ms for slot {} at frame {}", waitMs, fIndex, _frameCount);
 
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
 
-    const auto entriesBeforeClear = _frameResources[fIndex].size();
     _frameResources[fIndex].clear();
     _lastFGFramePresentId = _fgFramePresentId;
-    LOG_TRACE("[FGResourceLock] NewFrame resources.cleared thread={} slot={} frame={} entriesBefore={}",
-              GetCurrentThreadId(), fIndex, _frameCount, entriesBeforeClear);
 }
 
 void IFGFeature_Dx12::ReleaseResourceCopies()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
+        PendingWriterGuard pendingWriter(_resourceWriterWaiters[i]);
         const auto waitStart = GetTickCount64();
-        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies lock.begin thread={} slot={}", GetCurrentThreadId(), i);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
-        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies lock.acquired thread={} slot={} waitMs={}",
-                  GetCurrentThreadId(), i, GetTickCount64() - waitStart);
+        pendingWriter.acquired();
+        const auto waitMs = GetTickCount64() - waitStart;
+        if (waitMs >= 5)
+            LOG_WARN("[FGResourceLock] ReleaseResourceCopies waited {} ms for slot {}", waitMs, i);
 
         bool released = false;
 
@@ -406,8 +423,6 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
         if (released)
             _frameResources[i].clear();
 
-        LOG_TRACE("[FGResourceLock] ReleaseResourceCopies slot.complete thread={} slot={} released={}",
-                  GetCurrentThreadId(), i, released);
     }
 
     _mvFlip.reset();
@@ -421,15 +436,14 @@ void IFGFeature_Dx12::ForgetDevice()
 {
     for (size_t i = 0; i < BUFFER_COUNT; i++)
     {
+        PendingWriterGuard pendingWriter(_resourceWriterWaiters[i]);
         const auto waitStart = GetTickCount64();
-        LOG_TRACE("[FGResourceLock] ForgetDevice lock.begin thread={} slot={}", GetCurrentThreadId(), i);
         std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
-        LOG_TRACE("[FGResourceLock] ForgetDevice lock.acquired thread={} slot={} waitMs={}", GetCurrentThreadId(), i,
-                  GetTickCount64() - waitStart);
-        const auto entriesBeforeClear = _frameResources[i].size();
+        pendingWriter.acquired();
+        const auto waitMs = GetTickCount64() - waitStart;
+        if (waitMs >= 5)
+            LOG_WARN("[FGResourceLock] ForgetDevice waited {} ms for slot {}", waitMs, i);
         _frameResources[i].clear();
-        LOG_TRACE("[FGResourceLock] ForgetDevice resources.cleared thread={} slot={} entriesBefore={}",
-                  GetCurrentThreadId(), i, entriesBeforeClear);
     }
 
     _device = nullptr;
