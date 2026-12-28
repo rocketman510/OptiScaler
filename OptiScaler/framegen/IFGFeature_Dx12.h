@@ -4,6 +4,8 @@
 
 #include <upscalers/IFeature.h>
 
+#include <atomic>
+
 #include <shaders/resource_flip/RF_Dx12.h>
 #include <shaders/hudless_compare/HC_Dx12.h>
 #include <shaders/render_ui/RUI_Dx12.h>
@@ -90,6 +92,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, Dx12Resource> _frameResources[BUFFER_COUNT] {};
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
+    std::atomic<uint32_t> _resourceWriterWaiters[BUFFER_COUNT] {};
 
     std::unique_ptr<RF_Dx12> _mvFlip;
     std::unique_ptr<RF_Dx12> _depthFlip;
