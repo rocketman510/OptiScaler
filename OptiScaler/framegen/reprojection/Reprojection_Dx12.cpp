@@ -293,10 +293,12 @@ bool Reprojection_Dx12::Present()
         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
         auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
         traceStage("resources.end");
-        LOG_TRACE(
-            "[Reprojection] frame={} slot={} resources hudlessPresent={} hudlessValidity={} depthPresent={} depthValidity={} velocityPresent={} velocityValidity={}",
-            _frameCount, fIndex, hudless != nullptr, hudless ? (int) hudless->validity : -1, depth != nullptr,
-            depth ? (int) depth->validity : -1, velocity != nullptr, velocity ? (int) velocity->validity : -1);
+        LOG_TRACE("[Reprojection] frame={} slot={} resources "
+                  "hudless={} hudlessValidity={} depth={} depthValidity={} "
+                  "velocity={} velocityValidity={}",
+                  _frameCount, fIndex, static_cast<bool>(hudless), hudless ? (int) hudless->validity : -1,
+                  static_cast<bool>(depth), depth ? (int) depth->validity : -1, static_cast<bool>(velocity),
+                  velocity ? (int) velocity->validity : -1);
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
