@@ -252,6 +252,15 @@ class ResourceLockDiagnostics
             return;
         }
 
+        if (event.event == EventKind::PendingReadCollision)
+        {
+            LOG_WARN("[REPROJECTION_LOCK_TRACKING_COLLISION] seq={} slot={} frame={} thread={} resource={} "
+                     "heldReaders={} writerWaiters={} relatedSeq={}",
+                     event.sequence, event.slot, event.frame, event.threadId, resourceName, event.heldReaders,
+                     event.writerWaiters, event.relatedSequence);
+            return;
+        }
+
         LOG_WARN("[ReprojectionLockDiag] seq={} timeMs={} slot={} frame={} thread={} event={} operation={} "
                  "resource={} heldReaders={} writerWaiters={} elapsedMs={} relatedSeq={}",
                  event.sequence, event.timestampMs, event.slot, event.frame, event.threadId, EventName(event.event),
@@ -382,6 +391,7 @@ class ResourceLockDiagnostics
         {
             Record(EventKind::PendingReadCollision, frame, slot, static_cast<uint32_t>(Operation::GetResource),
                    resource, heldReaders, writerWaiters, 0, sequence);
+            _dumpMask.fetch_or(1u << slot, std::memory_order_release);
             return sequence;
         }
 
