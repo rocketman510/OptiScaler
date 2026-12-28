@@ -1,6 +1,9 @@
 name: Reprojection diagnostics build
 
 on:
+  push:
+    branches:
+      - debug/reprojection-lock-cycle-detector
   workflow_dispatch:
 
 permissions:
