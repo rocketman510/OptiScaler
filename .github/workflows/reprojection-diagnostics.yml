@@ -1,9 +1,10 @@
-name: Reprojection diagnostics build
+name: Reprojection lock fix build
 
 on:
   push:
     branches:
       - debug/reprojection-lock-cycle-detector
+      - fix/reprojection-nonrecursive-resource-lock
   workflow_dispatch:
 
 permissions:
@@ -60,7 +61,7 @@ jobs:
       - name: Upload diagnostic build
         uses: actions/upload-artifact@v7.0.0
         with:
-          name: OptiScaler-reprojection-diagnostics-${{ github.sha }}
+          name: OptiScaler-reprojection-fix-${{ github.sha }}
           path: artifacts\*
           if-no-files-found: error
           compression-level: 0
