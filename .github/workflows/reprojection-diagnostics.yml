@@ -52,7 +52,7 @@ jobs:
           @"
           Source commit: $env:GITHUB_SHA
           Configuration: ReleaseDebug | x64
-Build purpose: Single-lock reprojection resource snapshot
+          Build purpose: Single-lock reprojection resource snapshot
           Injected filename: dxgi.dll
           Symbols included: $([bool]$pdb)
           "@ | Set-Content .\artifacts\BUILD-INFO.txt
