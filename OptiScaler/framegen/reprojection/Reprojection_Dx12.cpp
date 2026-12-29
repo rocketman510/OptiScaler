@@ -309,53 +309,15 @@ bool Reprojection_Dx12::Present()
     {
         traceStage("resources.begin");
 
-        static const bool useSingleResourceLock = []()
-        {
-            wchar_t value[2] {};
-            const auto length = GetEnvironmentVariableW(L"OPTISCALER_REPROJECTION_SINGLE_RESOURCE_LOCK", value, 2);
-            return length == 1 && value[0] == L'1';
-        }();
-
-        LockedReprojectionResources lockedResources;
-        LockedDx12Resource hudlessLock;
-        LockedDx12Resource depthLock;
-        LockedDx12Resource velocityLock;
-        Dx12Resource* hudless = nullptr;
-        Dx12Resource* depth = nullptr;
-        Dx12Resource* velocity = nullptr;
-
-        if (useSingleResourceLock)
-        {
-            traceStage("resources.single-lock.begin");
-            lockedResources = GetReprojectionResources(fIndex, true);
-            hudless = lockedResources.hudlessColor;
-            depth = lockedResources.depth;
-            velocity = lockedResources.velocity;
-            traceStage("resources.single-lock.end");
-        }
-        else
-        {
-            uint32_t heldSharedResourceLocks = 0;
-
-            traceStage("resource.hudless.get.begin");
-            hudlessLock = GetResource(FG_ResourceType::HudlessColor, fIndex, true, heldSharedResourceLocks);
-            hudless = hudlessLock.resource;
-            if (hudlessLock.lock.owns_lock())
-                ++heldSharedResourceLocks;
-            traceStage("resource.hudless.get.end");
-
-            traceStage("resource.depth.get.begin");
-            depthLock = GetResource(FG_ResourceType::Depth, fIndex, true, heldSharedResourceLocks);
-            depth = depthLock.resource;
-            if (depthLock.lock.owns_lock())
-                ++heldSharedResourceLocks;
-            traceStage("resource.depth.get.end");
-
-            traceStage("resource.velocity.get.begin");
-            velocityLock = GetResource(FG_ResourceType::Velocity, fIndex, true, heldSharedResourceLocks);
-            velocity = velocityLock.resource;
-            traceStage("resource.velocity.get.end");
-        }
+        // std::shared_mutex is non-recursive. Each LockedDx12Resource retains its shared lock,
+        // so taking three individual resource locks for this slot can recursively acquire the same
+        // mutex and deadlock when a writer is queued. Snapshot all reprojection inputs under one lock.
+        traceStage("resources.single-lock.begin");
+        auto lockedResources = GetReprojectionResources(fIndex, true);
+        Dx12Resource* hudless = lockedResources.hudlessColor;
+        Dx12Resource* depth = lockedResources.depth;
+        Dx12Resource* velocity = lockedResources.velocity;
+        traceStage("resources.single-lock.end");
 
         traceStage("resources.end");
         const int resourceStateCode = GetReprojectionResourceState(hudless) |
@@ -364,10 +326,10 @@ bool Reprojection_Dx12::Present()
         static std::atomic<int> previousResourceState { -1 };
         const int oldResourceState = previousResourceState.exchange(resourceStateCode, std::memory_order_relaxed);
         if (resourceStateCode != oldResourceState)
-            LOG_DEBUG("[Reprojection] resource state changed frame={} slot={} lockMode={} "
+            LOG_DEBUG("[Reprojection] resource state changed frame={} slot={} lockMode=single "
                       "hudless={} depth={} velocity={}",
-                      _frameCount, fIndex, useSingleResourceLock ? "single" : "legacy", GetReprojectionResourceState(hudless),
-                      GetReprojectionResourceState(depth), GetReprojectionResourceState(velocity));
+                      _frameCount, fIndex, GetReprojectionResourceState(hudless), GetReprojectionResourceState(depth),
+                      GetReprojectionResourceState(velocity));
 
         if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
             (depth->validity != FG_ResourceValidity::ValidNow))
