@@ -183,8 +183,12 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     ID3D12GraphicsCommandList* GetUICommandList(int index = -1);
     ID3D12GraphicsCommandList* GetSCCommandList(int index = -1);
 
+    // A returned LockedDx12Resource owns the slot's shared lock. Do not call GetResource
+    // repeatedly for the same slot while an earlier result is alive: std::shared_mutex is
+    // non-recursive. Use GetReprojectionResources when several resources from one slot are needed.
     LockedDx12Resource GetResource(FG_ResourceType type, int index = -1, bool traceLockOrder = false,
                                    uint32_t callerHeldSharedLocks = 0);
+    // Returns all reprojection inputs protected by one shared lock for the selected frame slot.
     LockedReprojectionResources GetReprojectionResources(int index = -1, bool traceLockOrder = false);
     ID3D12CommandQueue* GetCommandQueue();
 
