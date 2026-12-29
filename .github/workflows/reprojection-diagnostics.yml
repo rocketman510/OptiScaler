@@ -1,9 +1,10 @@
-name: Reprojection diagnostics build
+name: Reprojection resource lock fix build
 
 on:
   push:
     branches:
       - debug/reprojection-lock-cycle-detector
+      - fix/reprojection-resource-lock-order
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,7 @@ jobs:
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v3
 
-      - name: Build optimized diagnostic DLL with symbols
+      - name: Build optimized lock-fix DLL with symbols
         run: msbuild .\OptiScaler.sln /m /p:Configuration=ReleaseDebug /p:Platform=x64 /verbosity:minimal
 
       - name: Stage game DLL and debug symbols
@@ -51,6 +52,7 @@ jobs:
           @"
           Source commit: $env:GITHUB_SHA
           Configuration: ReleaseDebug | x64
+Build purpose: Single-lock reprojection resource snapshot
           Injected filename: dxgi.dll
           Symbols included: $([bool]$pdb)
           "@ | Set-Content .\artifacts\BUILD-INFO.txt
@@ -60,7 +62,7 @@ jobs:
       - name: Upload diagnostic build
         uses: actions/upload-artifact@v7.0.0
         with:
-          name: OptiScaler-reprojection-diagnostics-${{ github.sha }}
+          name: OptiScaler-reprojection-lock-fix-${{ github.sha }}
           path: artifacts\*
           if-no-files-found: error
           compression-level: 0
